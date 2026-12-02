@@ -1,0 +1,47 @@
+# --- Credentials: the church account's YouTube OAuth client + live refresh token ---
+client_secrets.json
+client_secret*.json
+token.json
+*.token.json
+
+# --- Live config belongs on the container, not in git (see config.example.yaml) ---
+config.yaml
+
+# --- Media: never commit recordings, renders or intro clips ---
+*.mp4
+*.mkv
+*.mov
+*.m4a
+*.wav
+*.mp3
+*.opus
+*.ogg
+
+# --- Runtime state ---
+state.json
+state.json.tmp
+*.lock
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+ENV/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
