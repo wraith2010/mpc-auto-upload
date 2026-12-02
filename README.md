@@ -1,0 +1,208 @@
+# service-upload
+
+An unattended pipeline that turns a weekly church service recording into a
+YouTube video with no one at the keyboard.
+
+The service is streamed to Twitch and recorded by OBS. Every 15 minutes a
+systemd timer checks the recordings folder. For each finished recording it:
+
+1. **Trims off the pre-service content**, finding where it ends by listening
+   to the audio.
+2. **Prepends** a branded intro clip.
+3. **Applies** a fixed colour correction and loudness normalisation (ffmpeg).
+4. **Uploads** to YouTube as **unlisted**, titled from the date. A person
+   reviews it and publishes it in YouTube Studio.
+
+## The hard part: where does the service start?
+
+The bulletin says Sunday 10:30, but services start when they start. Cutting
+by the clock alone either clips the opening or leaves minutes of pre-roll in.
+
+Before the service, a canned **pre-roll video loops on-stream**. We have that
+exact file, so the question becomes "when does the known clip stop playing?"
+[`detect.py`](src/service_upload/detect.py) answers it from the audio:
+
+- Both the recording and the reference clip become **log-mel spectrogram**
+  frames, normalised so a different codec, bitrate or volume doesn't matter.
+- Each recording frame is compared with every point in the reference loop.
+  While the pre-roll plays, matches line up on a **diagonal** at a constant
+  offset into the loop, wrapping at the loop seam. Averaging along that
+  diagonal over two seconds removes chance matches.
+- An **adaptive threshold** (Otsu) separates "this is the pre-roll" from
+  "this isn't" for each recording. The trim point is the end of the last
+  sustained pre-roll run with live audio after it.
+- When the evidence is weak, it **refuses** rather than guessing: no pre-roll
+  found, pre-roll still playing at the end of the search window, or a run
+  too short to count.
+
+The clock still has two jobs: it decides **where to search** (a window around
+10:30), and it's the **fallback** when detection refuses. It never overrides
+a confident detection.
+
+```
+               recording start                     nominal 10:30
+                      |                                  |
+  audio:              [ pre-roll loop … loop … lo][ live service ............ ]
+                                                  ^ detected end -> cut here (minus 3 s pad)
+  clock fallback:                            ^ 10:29:00 (60 s early on purpose)
+  search window:      [<------ 30 min ------------------|---- 20 min ---->]
+```
+
+### How each recording is handled
+
+| Recording | Result |
+|---|---|
+| Sunday, starts before 10:29 | Audio detection, with the clock as fallback, then trim |
+| Sunday, starts 10:29–10:30 (the lead-in) | No trim |
+| Sunday, starts after 10:30 | No trim |
+| Sunday, starts > 2 h early | **Held** for review |
+| Audio and clock disagree by > 15 min | **Held** for review |
+| Any other day | No trim |
+| Filename isn't `YYYY-MM-DD HH-MM-SS.mp4` | Ignored entirely |
+
+Every recording that isn't held gets the intro, colour correction and loudness
+normalisation. Only the trim varies.
+
+### Deliberate choices that look like mistakes
+
+- **Unlisted, not public.** YouTube locks uploads from unverified API
+  projects to private, with no appeal. A person publishes each video in
+  Studio. The privacy setting is hard-coded on purpose.
+- **The clock cut is 60 s *before* 10:30.** A minute of dead air is cheap.
+  A clipped opening means re-rendering.
+- **Colour correction is a fixed `eq` preset**, not auto-levelling. Changing
+  every week looks worse than being slightly off the same way every week.
+- **A file must be several minutes old *and* the same size on two
+  consecutive polls.** OBS writes straight to the final filename, so
+  otherwise we'd pick up a stream that's still live.
+- **State is per-file with stages** (`seen → rendered → uploaded → done`,
+  or `held`). A crash during upload resumes without re-rendering, and a
+  finished upload is never repeated.
+
+## Repository layout
+
+```
+src/service_upload/
+  detect.py      audio detection (self-contained: numpy + ffmpeg)
+  decision.py    filename -> plan; plan + detection -> trim
+  config.py      YAML config
+  state.py       per-file stage tracking (atomic JSON)
+  render.py      ffmpeg command (trim, intro, eq, loudnorm)
+  upload.py      YouTube resumable upload (unlisted)
+  pipeline.py    one pass over the watch folder
+  cli.py         `service-upload` entry point
+  authorize.py   `service-upload-authorize` (one-time, on a desktop)
+systemd/         service + 15-minute timer
+deploy/          install.sh for the container
+docs/            lxc-spec.md: container spec and reasoning
+tests/           pytest suite (synthetic audio; no real recordings)
+```
+
+## Install
+
+Deployment target: an unprivileged Proxmox LXC (Debian 13), service account
+`svcupload`, data mount at `/srv/video`. See
+[docs/lxc-spec.md](docs/lxc-spec.md) for the container settings and why
+`cpuunits 50` and `backup=0` matter.
+
+### 1. Get YouTube credentials (once, on a desktop)
+
+1. In Google Cloud Console, create a project, enable **YouTube Data API v3**,
+   and create an **OAuth client ID** of type *Desktop app*. Download it as
+   `client_secrets.json`.
+2. On a desktop with a browser:
+   ```bash
+   python -m venv .venv && . .venv/bin/activate
+   pip install .
+   service-upload-authorize --client-secrets client_secrets.json --token token.json
+   ```
+   Sign in as the **church's YouTube account** and grant upload access.
+3. You now have `token.json`. It holds a live refresh token, so treat it like
+   a password. Both files are in `.gitignore`. Never commit them.
+
+### 2. Install on the container
+
+```bash
+git clone <this repo> /root/service-upload && cd /root/service-upload
+sudo ./deploy/install.sh
+```
+
+The script installs ffmpeg and Python, creates `svcupload`, creates the
+directories, installs into a venv at `/opt/service-upload/venv`, and writes
+`/etc/service-upload/config.yaml` from
+[config.example.yaml](config.example.yaml) if none exists. It also installs
+the systemd units. Re-running it is safe; it upgrades in place.
+
+Then copy in the four files it asks for:
+
+```
+/var/lib/service-upload/client_secrets.json   (mode 600, owner svcupload)
+/var/lib/service-upload/token.json            (mode 600, owner svcupload)
+/srv/video/assets/intro.mp4                   (must have an audio track)
+/srv/video/assets/preroll.mp4                 (the exact pre-roll file played on stream)
+```
+
+Re-run `./deploy/install.sh`. Once the files are present it enables the
+timer and runs `service-upload check`.
+
+### 3. Point OBS at the folder
+
+OBS must record to `/srv/video/incoming`, either directly or through a share
+or sync job, with its default filename format (`%CCYY-%MM-%DD %hh-%mm-%ss`)
+and the `.mp4` container.
+
+## Operate
+
+```bash
+service-upload check            # ffmpeg/ffprobe, paths, credentials
+service-upload status           # every recording and its stage
+service-upload run              # one pass now (what the timer runs)
+journalctl -u service-upload -e # logs
+systemctl list-timers service-upload.timer
+```
+
+(Run as `svcupload` with `SERVICE_UPLOAD_CONFIG=/etc/service-upload/config.yaml`,
+or pass `-c`.)
+
+**A recording is held.** `status` shows why. Watch the start of the
+recording, choose the cut point, and release it:
+
+```bash
+service-upload release "2026-05-03 10-15-02.mp4" --trim 1104   # seconds to cut
+service-upload release "2026-05-03 10-15-02.mp4" --no-trim
+```
+
+It's processed on the next timer run. A recording that fails 3 times
+(render or upload) is also held.
+
+**After each upload**, open YouTube Studio, check the video and publish it.
+
+**Disk.** Renders are deleted after upload. Originals move to
+`/srv/video/done` and are kept until you prune them.
+
+**Fallbacks.** Each clock-fallback trim logs a warning with the reason
+detection refused. If that happens every week, check that `preroll.mp4` is
+still the file actually played on stream.
+
+**Troubleshooting `226/NAMESPACE`.** If the service fails with this status,
+the container doesn't allow systemd sandboxing. Enable `nesting=1` on the CT,
+or comment out the hardening block in the unit.
+
+## Development
+
+```bash
+python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+pytest
+ruff check . && ruff format --check .
+```
+
+The detection tests generate synthetic audio: a looping tone melody as the
+reference, a recording that plays it, cuts off mid-loop and switches to
+different pitch-drifting "live" audio over a noise floor. The reference goes
+through AAC at 192k and the recording through MP3 at 64k. If there's no
+system ffmpeg, the `test` extra installs `imageio-ffmpeg`, which bundles one.
+Real recordings are never committed.
+
+The YouTube client is always stubbed in tests. Nothing here talks to
+YouTube except `service-upload run` with real credentials.

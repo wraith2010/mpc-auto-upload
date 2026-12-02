@@ -1,0 +1,53 @@
+# service-upload configuration (example).
+#
+# Copy to /etc/service-upload/config.yaml on the container and replace every
+# /PATH/TO/... placeholder. deploy/install.sh does this for you on first
+# install. The live config is not tracked in git.
+#
+# Values outside `paths` and the two `youtube` credential paths are the
+# built-in defaults, shown here so they're easy to find and change.
+
+paths:
+  watch_dir: /PATH/TO/video/incoming          # where OBS recordings land
+  work_dir: /PATH/TO/video/work               # scratch renders (large; keep out of backups)
+  done_dir: /PATH/TO/video/done               # originals move here after upload
+  intro_clip: /PATH/TO/video/assets/intro.mp4 # branded intro (must have an audio track)
+  preroll_reference: /PATH/TO/video/assets/preroll.mp4  # the canned pre-roll that loops before service
+  state_file: /PATH/TO/state/state.json       # keep on backed-up storage, NOT the scratch mount
+
+youtube:
+  client_secrets: /PATH/TO/state/client_secrets.json
+  token: /PATH/TO/state/token.json            # written by service-upload-authorize; holds a refresh token
+  title_template: "Sunday Service – {long_date}"  # fields: {long_date} {iso_date} {date:%...}
+  description: ""
+  category_id: "29"                           # Nonprofits & Activism
+  tags: []
+  # There is deliberately no privacy setting: uploads are always unlisted.
+
+schedule:
+  service_weekday: sunday
+  service_time: "10:30"           # nominal start; a hint, not the truth
+  pre_cut_seconds: 60             # clock-based cut lands this long BEFORE the nominal start
+  max_early_minutes: 120          # recordings starting earlier than this are held for review
+  search_before_minutes: 30       # audio search window around the nominal start
+  search_after_minutes: 20
+  max_disagreement_minutes: 15    # audio vs clock further apart than this -> held for review
+  audio_pad_seconds: 3.0          # cut this long before the detected pre-roll end
+
+watch:
+  min_age_minutes: 10             # file must be this old AND unchanged in size across two runs
+  max_attempts: 3                 # failures before a recording is held
+
+render:
+  eq: "eq=contrast=1.05:brightness=0.02:saturation=1.10"  # fixed preset, deliberately not adaptive
+  loudnorm: "loudnorm=I=-16:TP=-1.5:LRA=11"
+  width: 1920
+  height: 1080
+  fps: 30
+  crf: 20
+  preset: medium
+  audio_bitrate: 192k
+
+tools:
+  ffmpeg: ffmpeg
+  ffprobe: ffprobe
