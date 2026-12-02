@@ -1,0 +1,29 @@
+[Unit]
+Description=Process and upload service recordings (unlisted)
+Documentation=file:///opt/service-upload/README.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+# The data mount must be present; never process an empty mountpoint.
+RequiresMountsFor=/srv/video
+
+[Service]
+Type=oneshot
+User=svcupload
+Group=svcupload
+Environment=SERVICE_UPLOAD_CONFIG=/etc/service-upload/config.yaml
+ExecStart=/opt/service-upload/venv/bin/service-upload run
+# A long render shouldn't be killed; one service is ~2h of 1080p.
+TimeoutStartSec=6h
+# Be a good neighbour on the shared host (cpuunits in the CT config does the heavy lifting).
+Nice=10
+IOSchedulingClass=idle
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/video /var/lib/service-upload
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

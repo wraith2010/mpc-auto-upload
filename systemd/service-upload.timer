@@ -1,0 +1,12 @@
+[Unit]
+Description=Poll for new service recordings every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=60
+Persistent=true
+# systemd never starts a second instance of a oneshot that is still running,
+# so a long render simply delays the next poll.
+
+[Install]
+WantedBy=timers.target

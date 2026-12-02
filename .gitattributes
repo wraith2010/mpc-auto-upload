@@ -1,0 +1,4 @@
+# Shell scripts, units and configs must stay LF to run on the container.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
