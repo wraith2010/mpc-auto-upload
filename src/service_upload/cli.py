@@ -71,7 +71,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
-        "-c", "--config", default=None,
+        "-c",
+        "--config",
+        default=None,
         help=f"config file (default: $SERVICE_UPLOAD_CONFIG or {default_config_path()})",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")

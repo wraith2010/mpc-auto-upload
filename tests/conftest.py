@@ -48,7 +48,7 @@ def tone_sequence(
 ) -> np.ndarray:
     """A melody of harmonic tones with per-note envelopes."""
     rng = np.random.default_rng(seed)
-    n = int(round(seconds * SR))
+    n = round(seconds * SR)
     t = np.arange(n) / SR
     note_idx = (t // note_seconds).astype(int)
     notes = rng.integers(midi_range[0], midi_range[1], size=note_idx.max() + 1)
@@ -77,8 +77,22 @@ def write_wav(path: Path, samples: np.ndarray) -> Path:
 
 def encode(ffmpeg: str, wav: Path, out: Path, codec: str, bitrate: str, rate: int) -> Path:
     subprocess.run(
-        [ffmpeg, "-hide_banner", "-v", "error", "-y", "-i", str(wav),
-         "-c:a", codec, "-b:a", bitrate, "-ar", str(rate), str(out)],
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            str(wav),
+            "-c:a",
+            codec,
+            "-b:a",
+            bitrate,
+            "-ar",
+            str(rate),
+            str(out),
+        ],
         check=True,
     )
     return out
@@ -104,8 +118,8 @@ def preroll_segment(seconds: float, phase: float = PREROLL_PHASE) -> np.ndarray:
     loop = reference_loop()
     reps = int(np.ceil((phase + seconds) / LOOP_SECONDS)) + 1
     tiled = np.tile(loop, reps)
-    s = int(round(phase * SR))
-    return 0.6 * tiled[s : s + int(round(seconds * SR))]  # stream mix is quieter
+    s = round(phase * SR)
+    return 0.6 * tiled[s : s + round(seconds * SR)]  # stream mix is quieter
 
 
 def live_segment(seconds: float) -> np.ndarray:

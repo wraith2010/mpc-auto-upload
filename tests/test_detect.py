@@ -16,9 +16,7 @@ TOLERANCE = 1.5  # seconds
 
 
 def run(audio_dir, ffmpeg_exe, name, **kw):
-    return detect.find_preroll_end(
-        audio_dir / f"{name}.mp4", audio_dir / "reference.mp4", ffmpeg=ffmpeg_exe, **kw
-    )
+    return detect.find_preroll_end(audio_dir / f"{name}.mp4", audio_dir / "reference.mp4", ffmpeg=ffmpeg_exe, **kw)
 
 
 def test_finds_transition_cut_mid_loop(audio_dir, ffmpeg_exe):
@@ -66,7 +64,7 @@ def test_missing_file_raises(audio_dir, ffmpeg_exe, tmp_path):
 
 
 def frames(seconds):
-    return int(round(seconds * detect.FRAME_RATE))
+    return round(seconds * detect.FRAME_RATE)
 
 
 def test_decide_on_clean_step():

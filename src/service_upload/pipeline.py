@@ -20,9 +20,9 @@ import contextlib
 import logging
 import shutil
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
 
 from . import detect as detect_mod
 from . import render as render_mod
@@ -122,7 +122,9 @@ def _decide(run: _Run, path: Path, plan: Plan, rec: dict) -> TrimDecision:
         log.warning("%s: %s", path.name, decision.reason)
     if decision.action is Action.PROCESS and decision.trim_seconds >= duration:
         return TrimDecision(
-            Action.HOLD, 0.0, "none",
+            Action.HOLD,
+            0.0,
+            "none",
             f"cut point {decision.trim_seconds:.0f}s is past the end of the recording ({duration:.0f}s)",
         )
     return decision
@@ -232,7 +234,7 @@ def run_once(cfg: Config, deps: Deps | None = None) -> list[Outcome]:
                 continue  # not a recording: ignored entirely, not even recorded
             try:
                 outcomes.append(_advance(run, path, plan))
-            except Exception as exc:  # noqa: BLE001 - one bad file mustn't stop the rest
+            except Exception as exc:
                 outcomes.append(_record_failure(run, path.name, exc))
 
         # Uploaded but cleanup interrupted after the original was moved.

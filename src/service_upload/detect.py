@@ -198,7 +198,7 @@ def _reference_features(samples: np.ndarray) -> np.ndarray:
 def _match_scores(rec: np.ndarray, ref: np.ndarray) -> np.ndarray:
     """Best diagonally-smoothed similarity to the reference loop, per frame."""
     n, nr = rec.shape[0], ref.shape[0]
-    half = int(round(SMOOTH_SECONDS * FRAME_RATE / 2))
+    half = round(SMOOTH_SECONDS * FRAME_RATE / 2)
     lags = np.arange(nr)
     scores = np.empty(n, dtype=np.float32)
     for b0 in range(0, n, BLOCK_FRAMES):
@@ -236,7 +236,7 @@ def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     """[start, end) index pairs of True runs."""
     padded = np.concatenate([[False], mask, [False]]).astype(np.int8)
     d = np.diff(padded)
-    return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
+    return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1), strict=False))
 
 
 def _bridge(mask: np.ndarray, max_gap: int) -> np.ndarray:
@@ -249,8 +249,8 @@ def _bridge(mask: np.ndarray, max_gap: int) -> np.ndarray:
 
 def decide(scores: np.ndarray, start: float = 0.0) -> Detection:
     """Turn per-frame match scores into a transition time, or a refusal."""
-    min_run = int(round(MIN_RUN_SECONDS * FRAME_RATE))
-    min_tail = int(round(MIN_TAIL_SECONDS * FRAME_RATE))
+    min_run = round(MIN_RUN_SECONDS * FRAME_RATE)
+    min_tail = round(MIN_TAIL_SECONDS * FRAME_RATE)
     if scores.size < min_run + min_tail:
         return Detection(None, "search window too short")
 
@@ -269,7 +269,7 @@ def decide(scores: np.ndarray, start: float = 0.0) -> Detection:
     if high.mean() < MIN_MATCH_SCORE:
         return Detection(None, "no strong match to the pre-roll", contrast=contrast, threshold=thr)
 
-    mask = _bridge(scores >= thr, int(round(MAX_GAP_SECONDS * FRAME_RATE)))
+    mask = _bridge(scores >= thr, round(MAX_GAP_SECONDS * FRAME_RATE))
     long_runs = [(s, e) for s, e in _runs(mask) if e - s >= min_run]
     if not long_runs:
         return Detection(None, "pre-roll run too short to count", contrast=contrast, threshold=thr)

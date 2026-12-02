@@ -60,24 +60,24 @@ def test_upload_is_unlisted_never_public():
 
 
 def test_retries_transient_errors():
-    svc, up = make([HttpLikeError(503), OSError("reset"), (None, {"id": "abc"})])
+    _svc, up = make([HttpLikeError(503), OSError("reset"), (None, {"id": "abc"})])
     assert up.upload(Path("x.mp4"), **ARGS) == "abc"
 
 
 def test_does_not_retry_client_errors():
-    svc, up = make([HttpLikeError(403)])
+    _svc, up = make([HttpLikeError(403)])
     with pytest.raises(UploadError):
         up.upload(Path("x.mp4"), **ARGS)
 
 
 def test_gives_up_after_max_retries():
-    svc, up = make([HttpLikeError(500)] * (upload.MAX_RETRIES + 1))
+    _svc, up = make([HttpLikeError(500)] * (upload.MAX_RETRIES + 1))
     with pytest.raises(UploadError):
         up.upload(Path("x.mp4"), **ARGS)
 
 
 def test_missing_video_id_is_an_error():
-    svc, up = make([(None, {})])
+    _svc, up = make([(None, {})])
     with pytest.raises(UploadError):
         up.upload(Path("x.mp4"), **ARGS)
 

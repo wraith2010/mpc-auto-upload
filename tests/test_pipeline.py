@@ -146,7 +146,7 @@ def test_audio_detection_drives_the_trim(h):
     assert job.trim_seconds == 1100.0 - h.cfg.schedule.audio_pad_seconds
     assert job.intro == h.cfg.paths.intro_clip
     assert h.state(SUNDAY)["trim_source"] == "audio"
-    (name, start, end) = h.detections[0]
+    (_name, start, end) = h.detections[0]
     assert start == 0.0 and end == 898.0 + 20 * 60
 
 

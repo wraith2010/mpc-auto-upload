@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Protocol
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ class YouTubeUploader:
         return MediaFileUpload(str(path), mimetype="video/mp4", chunksize=CHUNK_BYTES, resumable=True)
 
     @classmethod
-    def from_files(cls, client_secrets: Path, token: Path) -> "YouTubeUploader":
+    def from_files(cls, client_secrets: Path, token: Path) -> YouTubeUploader:
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
         from googleapiclient.discovery import build
@@ -105,7 +106,7 @@ class YouTubeUploader:
                 retries = 0
                 if status is not None:
                     log.info("upload %s: %d%%", path.name, int(status.progress() * 100))
-            except Exception as exc:  # noqa: BLE001 - classify below
+            except Exception as exc:
                 if not _retryable(exc) or retries >= MAX_RETRIES:
                     raise UploadError(f"upload of {path.name} failed: {exc}") from exc
                 retries += 1

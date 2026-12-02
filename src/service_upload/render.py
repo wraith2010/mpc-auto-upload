@@ -60,12 +60,29 @@ def build_command(job: RenderJob, output: Path | None = None) -> list[str]:
         ]
     )
     cmd += [
-        "-filter_complex", graph,
-        "-map", "[v]", "-map", "[a]",
-        "-c:v", "libx264", "-preset", s.preset, "-crf", str(s.crf),
-        "-c:a", "aac", "-b:a", s.audio_bitrate, "-ar", "48000",
-        "-movflags", "+faststart",
-        "-f", "mp4", str(output),
+        "-filter_complex",
+        graph,
+        "-map",
+        "[v]",
+        "-map",
+        "[a]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        s.preset,
+        "-crf",
+        str(s.crf),
+        "-c:a",
+        "aac",
+        "-b:a",
+        s.audio_bitrate,
+        "-ar",
+        "48000",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(output),
     ]
     return cmd
 

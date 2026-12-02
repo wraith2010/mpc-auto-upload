@@ -49,10 +49,26 @@ def test_real_render_with_ffmpeg(tmp_path, ffmpeg_exe):
     def synth(name, seconds, size, colour):
         out = tmp_path / name
         subprocess.run(
-            [ffmpeg_exe, "-v", "error", "-y",
-             "-f", "lavfi", "-i", f"color=c={colour}:s={size}:r=25:d={seconds}",
-             "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={seconds}",
-             "-c:v", "libx264", "-c:a", "aac", "-shortest", str(out)],
+            [
+                ffmpeg_exe,
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={colour}:s={size}:r=25:d={seconds}",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency=440:sample_rate=44100:duration={seconds}",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(out),
+            ],
             check=True,
         )
         return out
@@ -66,6 +82,6 @@ def test_real_render_with_ffmpeg(tmp_path, ffmpeg_exe):
     probe = subprocess.run([ffmpeg_exe, "-i", str(j.output)], capture_output=True, text=True)
     # ~2 s intro + ~3 s of trimmed recording
     dur = probe.stderr.split("Duration: ")[1].split(",")[0]
-    h, m, s = dur.split(":")
+    _h, m, s = dur.split(":")
     assert 4.5 <= float(s) + 60 * int(m) <= 5.6
     assert "320x180" in probe.stderr
