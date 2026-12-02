@@ -79,6 +79,36 @@ normalisation. Only the trim varies.
   or `held`). A crash during upload resumes without re-rendering, and a
   finished upload is never repeated.
 
+## Public site and the YouTube API audit
+
+YouTube restricts uploads from API projects it hasn't audited to **private**,
+whatever privacy status the upload asks for. To upload public or unlisted
+videos, the Google Cloud project has to pass a **YouTube API Services
+compliance audit**. That audit wants a public homepage, privacy policy and
+terms of service that meet the
+[YouTube API Developer Policies](https://developers.google.com/youtube/terms/developer-policies).
+
+[`site/`](site/) is that site: an explainer homepage plus both legal pages.
+
+1. Fill in every `TODO` in [`site/site.json`](site/site.json): church name,
+   app name (exactly as on the OAuth consent screen), contact email, site
+   URL, governing law and effective date. Set `custom_domain` if you serve
+   it from your own domain. The build refuses to run while any `TODO`
+   remains.
+2. Preview locally: `python site/build.py` writes `site/_site/`. Open
+   `index.html`.
+3. Publish: enable **Settings → Pages → Source: GitHub Actions**, then push.
+   [`pages.yml`](.github/workflows/pages.yml) builds and deploys it.
+4. Verify the domain in **Google Search Console**, add it under
+   **Authorized domains** on the OAuth consent screen, and set the homepage,
+   privacy policy and terms URLs there.
+5. Submit the
+   [YouTube API Services Audit and Quota Extension Form](https://support.google.com/youtube/contact/yt_api_form).
+
+Until the audit passes, `PRIVACY_STATUS` in
+[`upload.py`](src/service_upload/upload.py) stays `unlisted`, and YouTube
+will still lock the uploads to private.
+
 ## Repository layout
 
 ```

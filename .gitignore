@@ -45,3 +45,6 @@ ENV/
 .idea/
 .DS_Store
 Thumbs.db
+
+# --- Built site output ---
+site/_site/

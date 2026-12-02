@@ -1,0 +1,130 @@
+<!-- title: Privacy Policy -->
+<article class="legal">
+<h1>Privacy Policy</h1>
+<p class="meta">Effective {{ effective_date }}</p>
+
+<p>
+  This policy explains what information <strong>{{ app_name }}</strong> (“the tool”) accesses,
+  stores, uses and shares. The tool is operated by <strong>{{ org_name }}</strong> (“we”, “us”).
+  It's an internal tool that uploads recordings of our services to {{ org_name }}'s own
+  YouTube channel.
+</p>
+
+<h2>1. We use YouTube API Services</h2>
+<p>
+  The tool uses <strong>YouTube API Services</strong> to upload videos. By using the tool,
+  you agree to be bound by the
+  <a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a>.
+  Google's handling of information is described in the
+  <a href="https://policies.google.com/privacy">Google Privacy Policy</a>
+  (<a href="http://www.google.com/policies/privacy">http://www.google.com/policies/privacy</a>).
+</p>
+
+<h2>2. Who uses the tool</h2>
+<p>
+  Only {{ org_name }}'s authorised media staff and volunteers use the tool, and they connect
+  it to one Google account: the account that owns {{ org_name }}'s YouTube channel. The tool
+  has no public sign-up and no user interface for the public. Members of the public who
+  watch our videos on YouTube never interact with it.
+</p>
+
+<h2>3. Information the tool accesses</h2>
+<p>When {{ org_name }}'s account authorises the tool, Google grants it one permission:</p>
+<ul>
+  <li><strong><code>https://www.googleapis.com/auth/youtube.upload</code></strong>: upload videos to the channel.</li>
+</ul>
+<p>
+  The tool does <strong>not</strong> request or read the account's email, contacts, profile,
+  subscribers, comments, analytics, watch history or any other Google or YouTube data.
+</p>
+
+<h2>4. Information the tool stores</h2>
+<ul>
+  <li>
+    <strong>OAuth credentials.</strong> An access token and refresh token issued by Google, so the
+    tool can upload without anyone signing in each week. They are stored in a file on
+    {{ org_name }}'s own server, readable only by the account the tool runs under, and are never
+    transmitted anywhere except to Google.
+  </li>
+  <li>
+    <strong>Upload records.</strong> For each recording: its filename, its processing stage, the
+    title we gave it, and the YouTube video ID that YouTube returns after upload. These records
+    stop the same service from being uploaded twice.
+  </li>
+  <li>
+    <strong>Video files.</strong> The service recordings themselves, and the edited versions the
+    tool produces, are stored on {{ org_name }}'s server. Edited versions are deleted after a
+    successful upload. Original recordings are kept until our staff remove them.
+  </li>
+</ul>
+
+<h2>5. How information is used and shared</h2>
+<p>
+  Stored information is used only to edit our service recordings and upload them to
+  {{ org_name }}'s YouTube channel. The tool sends the edited video and its title, description,
+  tags, category and visibility setting to YouTube through YouTube API Services.
+</p>
+<p>
+  We do not sell, rent or share any of this information with anyone else, use it for
+  advertising, or combine it with other data.
+</p>
+
+<h2>6. Cookies and tracking</h2>
+<p>
+  The tool runs unattended on our server and has no web interface, so it does not place
+  cookies or store information on anyone's browser or device. This website does not use
+  cookies, analytics or tracking scripts. The company hosting the website may keep standard
+  server logs (such as IP addresses) for security and operations.
+</p>
+
+<h2>7. Revoking access and deleting data</h2>
+<p>
+  The account owner can revoke the tool's access at any time from the Google security
+  settings page:
+  <a href="https://security.google.com/settings/security/permissions">https://security.google.com/settings/security/permissions</a>.
+  Once access is revoked, the stored tokens stop working and the tool can no longer upload.
+</p>
+<p>
+  To have stored credentials and upload records deleted, write to
+  <a href="mailto:{{ contact_email }}">{{ contact_email }}</a>. We delete them within seven (7)
+  days of the request, or of learning that access has been revoked. Videos already published on
+  YouTube are managed in YouTube Studio and are not affected by deleting the tool's records.
+</p>
+
+<h2>8. Retention</h2>
+<p>
+  We keep OAuth credentials while the tool is in use, and upload records for as long as they
+  are needed to prevent duplicate uploads, or until deletion is requested as described above.
+</p>
+
+<h2>9. Security</h2>
+<p>
+  The tool runs as a dedicated, unprivileged service account on a server {{ org_name }}
+  controls. Credential files are readable only by that account and are never kept in source
+  control.
+</p>
+
+<h2>10. People who appear in our videos</h2>
+<p>
+  Our services are livestreamed publicly, and recordings may show people attending. If you have
+  a question or concern about appearing in one of our videos, please contact us at
+  <a href="mailto:{{ contact_email }}">{{ contact_email }}</a>.
+</p>
+
+<h2>11. Children</h2>
+<p>
+  The tool is used only by {{ org_name }}'s staff and volunteers. It is not directed at children
+  and does not collect information from them.
+</p>
+
+<h2>12. Changes to this policy</h2>
+<p>
+  If we change this policy, we will update it on this page and revise the effective date above.
+</p>
+
+<h2>13. Contact</h2>
+<p>
+  Questions or complaints about this policy or the tool's privacy practices:
+  <a href="mailto:{{ contact_email }}">{{ contact_email }}</a>.
+</p>
+</article>

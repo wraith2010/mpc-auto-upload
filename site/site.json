@@ -1,0 +1,9 @@
+{
+  "org_name": "TODO: church name, e.g. Example Community Church",
+  "app_name": "TODO: app name exactly as shown on the Google OAuth consent screen",
+  "contact_email": "TODO: a monitored address, e.g. media@example.org",
+  "site_url": "TODO: where this site is served, e.g. https://media.example.org",
+  "custom_domain": "",
+  "jurisdiction": "TODO: governing law, e.g. the State of Ohio, United States",
+  "effective_date": "TODO: e.g. December 2, 2026"
+}

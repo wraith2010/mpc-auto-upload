@@ -1,0 +1,114 @@
+<!-- title: About -->
+<section class="hero">
+  <p class="eyebrow">{{ org_name }} · media team tool</p>
+  <h1>Sunday's service on YouTube, without anyone staying late to edit it.</h1>
+  <p class="lede">
+    <strong>{{ app_name }}</strong> is a small program that runs on {{ org_name }}'s own server.
+    It takes the recording of each week's livestreamed service, cuts off the pre-service
+    countdown, adds our intro, evens out the picture and sound, and uploads the result to
+    {{ org_name }}'s YouTube channel.
+  </p>
+</section>
+
+<section>
+  <h2>What it does</h2>
+  <ol class="steps">
+    <li>
+      <h3>Finds where the service starts</h3>
+      <p>Before each service a short pre-roll video loops on the stream. The tool recognises
+      that clip by its sound and cuts the recording where it stops playing.</p>
+    </li>
+    <li>
+      <h3>Adds our intro</h3>
+      <p>A short branded clip goes at the front, so every week's video opens the same way.</p>
+    </li>
+    <li>
+      <h3>Evens out picture and sound</h3>
+      <p>The same colour adjustment every week keeps videos consistent, and loudness is
+      levelled so nobody has to reach for the volume.</p>
+    </li>
+    <li>
+      <h3>Uploads to our channel</h3>
+      <p>The finished video goes to {{ org_name }}'s YouTube channel, titled with the date.</p>
+    </li>
+  </ol>
+</section>
+
+<section>
+  <h2>How it finds the start</h2>
+  <p>
+    The service time on the bulletin is a good guess but not a promise. Services start
+    when they start. Instead of trusting the clock, the tool listens for the pre-roll.
+  </p>
+  <figure class="diagram">
+    <svg viewBox="0 0 720 210" role="img" aria-labelledby="dg-title dg-desc">
+      <title id="dg-title">Where the recording is cut</title>
+      <desc id="dg-desc">A recording begins with the pre-roll clip looping several times, cut off part-way through a loop, followed by the live service. The tool cuts where the pre-roll stops. The scheduled start time is used only as a search hint and as a fallback.</desc>
+      <text class="lbl" x="20" y="36">Recording</text>
+      <g>
+        <rect class="pre" x="120" y="20" width="96" height="28" rx="4"/>
+        <rect class="pre" x="220" y="20" width="96" height="28" rx="4"/>
+        <rect class="pre" x="320" y="20" width="62" height="28" rx="4"/>
+        <text class="in" x="168" y="39" text-anchor="middle">pre-roll</text>
+        <text class="in" x="268" y="39" text-anchor="middle">pre-roll</text>
+        <text class="in" x="351" y="39" text-anchor="middle">pre-…</text>
+        <rect class="live" x="386" y="20" width="314" height="28" rx="4"/>
+        <text class="in live-text" x="543" y="39" text-anchor="middle">live service</text>
+      </g>
+      <line class="cut" x1="384" y1="8" x2="384" y2="144"/>
+      <text class="cut-text" x="392" y="142">cut here: the pre-roll stopped</text>
+      <text class="lbl" x="20" y="84">Search area</text>
+      <line class="axis" x1="150" y1="80" x2="640" y2="80"/>
+      <line class="tick" x1="150" y1="72" x2="150" y2="88"/>
+      <line class="tick" x1="640" y1="72" x2="640" y2="88"/>
+      <line class="sched" x1="460" y1="66" x2="460" y2="94"/>
+      <text class="muted" x="460" y="108" text-anchor="middle">scheduled start (a hint)</text>
+      <text class="lbl" x="20" y="170">Matching</text>
+      <polyline class="score" points="120,152 380,152 388,186 700,186"/>
+      <text class="muted" x="124" y="146">sounds like the pre-roll</text>
+      <text class="muted" x="560" y="202">doesn't</text>
+    </svg>
+    <figcaption>The pre-roll loops until someone switches to the live feed, often part-way through a loop.
+    The tool cuts where the matching stops.</figcaption>
+  </figure>
+  <p>
+    It turns the sound into a fingerprint of which pitches are loud at each instant, and
+    compares the recording against the pre-roll clip a couple of seconds at a time, so a
+    chance resemblance doesn't count. When the matching stops and the live service
+    takes over, that's the cut.
+  </p>
+  <p>
+    If the evidence isn't clear (no pre-roll found, the pre-roll still playing at the
+    end of the search, or a match too brief to trust), the tool doesn't guess. It
+    falls back to cutting a minute before the scheduled time, or sets the recording aside
+    for a person to check. A minute of extra footage is better than a clipped opening.
+  </p>
+</section>
+
+<section id="google-access" class="callout">
+  <h2>What it does with our Google account</h2>
+  <p>
+    {{ app_name }} signs in to <strong>{{ org_name }}'s own YouTube channel</strong> and nothing else.
+    It's an internal tool used by {{ org_name }}'s media team, not an app for the public:
+    nobody outside {{ org_name }} signs in to it or gives it access to their account.
+  </p>
+  <dl class="facts">
+    <dt>Permission requested</dt>
+    <dd><code>youtube.upload</code>: upload videos to the channel. That's all.</dd>
+    <dt>What it sends to YouTube</dt>
+    <dd>Our edited service video, its title, description, tags, category and visibility setting.</dd>
+    <dt>What it never touches</dt>
+    <dd>Viewers, comments, subscribers, analytics, email, contacts or any other Google data.</dd>
+    <dt>Where the sign-in is kept</dt>
+    <dd>On {{ org_name }}'s own server, readable only by the tool's service account.</dd>
+  </dl>
+  <p>Full details are in our <a href="privacy.html">Privacy Policy</a> and <a href="terms.html">Terms of Service</a>.
+  This tool uses YouTube API Services. Use of YouTube is subject to the
+  <a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a> and the
+  <a href="https://policies.google.com/privacy">Google Privacy Policy</a>.</p>
+</section>
+
+<section>
+  <h2>Questions</h2>
+  <p>Write to <a href="mailto:{{ contact_email }}">{{ contact_email }}</a>.</p>
+</section>
