@@ -94,3 +94,11 @@ def test_preroll_reference_is_optional():
     assert config_from_dict(raw).paths.preroll_reference is None
     raw["paths"]["preroll_reference"] = "/x/preroll.mp4"
     assert config_from_dict(raw).paths.preroll_reference == Path("/x/preroll.mp4")
+
+
+def test_old_config_with_done_dir_still_loads():
+    raw = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    assert "done_dir" not in raw["paths"]
+    raw["paths"]["done_dir"] = "/x/done"  # configs written before originals stopped moving
+    cfg = config_from_dict(raw)
+    assert cfg.watch.max_age_days == 7

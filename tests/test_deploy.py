@@ -87,12 +87,12 @@ def test_auto_deploy_reads_whole_script_before_running():
     assert lines[-2:] == ['main "$@"', "exit $?"]
 
 
-def test_pipeline_unit_can_write_the_watch_folder():
-    """ProtectSystem=strict: the watch folder must be writable or finished recordings can't be moved out."""
+def test_pipeline_unit_needs_the_watch_folder_but_never_writes_it():
+    """Recordings are left where OBS put them, so the share can be mounted read-only."""
     unit = (ROOT / "systemd" / "service-upload.service").read_text()
     rw = next(line for line in unit.splitlines() if line.startswith("ReadWritePaths="))
     mounts = next(line for line in unit.splitlines() if line.startswith("RequiresMountsFor="))
     install = (ROOT / "deploy" / "install.sh").read_text()
     assert 'WATCH_DIR="${WATCH_DIR:-/mnt/mpcstream}"' in install
-    assert "/mnt/mpcstream" in rw.split("=", 1)[1].split()
+    assert "/mnt/mpcstream" not in rw.split("=", 1)[1].split()
     assert "/mnt/mpcstream" in mounts.split("=", 1)[1].split()

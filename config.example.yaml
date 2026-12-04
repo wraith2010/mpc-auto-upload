@@ -10,7 +10,6 @@
 paths:
   watch_dir: /PATH/TO/incoming                # where OBS recordings land (the NAS share)
   work_dir: /PATH/TO/video/work               # scratch renders (large; keep out of backups)
-  done_dir: /PATH/TO/video/done               # originals move here after upload
   intro_clip: /PATH/TO/video/assets/intro.mp4 # branded intro (must have an audio track)
   # Optional. Leave unset and the pre-roll loop is learned from the opening of
   # each recording, so nothing needs updating when the pre-roll changes. Set it
@@ -40,6 +39,7 @@ schedule:
 watch:
   min_age_minutes: 10             # file must be this old AND unchanged in size across two runs
   max_attempts: 3                 # failures before a recording is held
+  max_age_days: 7                 # older than this when first seen -> skipped, not uploaded (release to process)
 
 render:
   eq: "eq=contrast=1.05:brightness=0.02:saturation=1.10"  # fixed preset, deliberately not adaptive

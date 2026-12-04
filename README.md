@@ -65,6 +65,7 @@ a confident detection.
 | Audio and clock disagree by > 15 min | **Held** for review |
 | Any other day | No trim |
 | Filename isn't `YYYY-MM-DD HH-MM-SS.mp4` | Ignored entirely |
+| Already > 7 days old when first seen | **Skipped**: not uploaded unless you release it |
 
 Every recording that isn't held gets the intro, colour correction and loudness
 normalisation. Only the trim varies.
@@ -82,8 +83,16 @@ normalisation. Only the trim varies.
   consecutive polls.** OBS writes straight to the final filename, so
   otherwise we'd pick up a stream that's still live.
 - **State is per-file with stages** (`seen → rendered → uploaded → done`,
-  or `held`). A crash during upload resumes without re-rendering, and a
+  or `held`/`skipped`). A crash during upload resumes without re-rendering, and a
   finished upload is never repeated.
+- **Recordings are never moved or changed.** They stay on the NAS where OBS
+  put them. The state file (on backed-up storage) is what says a recording is
+  done, so the share can be mounted read-only.
+- **Old recordings are skipped, not uploaded.** Anything already more than
+  `watch.max_age_days` (7) old when the uploader first sees it is marked
+  *skipped*. That covers the backlog already on the share at install, and
+  stops a mass re-upload if the state file is ever lost. Release one from the
+  dashboard to process it.
 
 ## Public site and the YouTube API audit
 
@@ -227,13 +236,13 @@ container as `/mnt/mpcstream`, which is where the app looks for recordings
 
 ```bash
 # on the Proxmox host (use the next free mpN), then restart the CT
-pct set 111 -mp1 /mnt/nas/mpcstream,mp=/mnt/mpcstream,backup=0
+pct set 111 -mp1 /mnt/nas/mpcstream,mp=/mnt/mpcstream,backup=0,ro=1
 ```
 
-The service account moves each finished recording out of the share, so it
-needs read, write and delete there. In an unprivileged CT, container uid `U`
-is host uid `100000+U`: mount the share on the host with
-`uid=100000+<svcupload uid>,gid=100000+<svcupload gid>,file_mode=0664,dir_mode=0775`.
+The uploader only reads the share (`ro=1`). Files must be readable by
+`svcupload` inside the container. CIFS mounts are world-readable by default
+(`file_mode=0755`), which is enough; if yours isn't, add `file_mode=0644,dir_mode=0755`
+to the host mount.
 
 ## Dashboard
 
@@ -349,8 +358,9 @@ is also held.
 
 **After each upload**, open YouTube Studio, check the video and publish it.
 
-**Disk.** Renders are deleted after upload. Originals move to
-`/srv/video/done` and are kept until you prune them.
+**Disk.** Renders are deleted after upload. Originals stay on the NAS,
+untouched; clean them up there whenever you like (the uploader won't mind
+them disappearing).
 
 **Fallbacks.** Each clock-fallback trim logs a warning with the reason
 detection refused. If that happens every week, check that the recording

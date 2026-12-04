@@ -28,16 +28,20 @@ class ConfigError(ValueError):
     pass
 
 
+OPTIONAL_PATHS = ("preroll_reference", "done_dir")
+
+
 @dataclass(frozen=True)
 class Paths:
     watch_dir: Path
     work_dir: Path
-    done_dir: Path
     state_file: Path
     intro_clip: Path
     # A file of the pre-roll loop. Optional: without one (or if it's missing),
     # the loop is learned from the opening of each recording.
     preroll_reference: Path | None = None
+    # No longer used: originals stay where OBS put them. Accepted so older configs still load.
+    done_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +78,11 @@ class WatchSettings:
     # consecutive runs. OBS writes straight to the final filename.
     min_age_minutes: float = 10.0
     max_attempts: int = 3
+    # Recordings stay in the watch folder after upload, and the state file is
+    # what says they're done. A recording already older than this when first
+    # seen (the backlog on a first install, or everything after losing the
+    # state file) is skipped rather than uploaded again. Release one to process it.
+    max_age_days: float = 7.0
 
 
 @dataclass(frozen=True)
@@ -158,7 +167,7 @@ def config_from_dict(raw: dict) -> Config:
         raise ConfigError("config root must be a mapping")
 
     p = _known(_section(raw, "paths"), "paths", Paths)
-    _require(p, "paths", tuple(k for k in Paths.__dataclass_fields__ if k != "preroll_reference"))
+    _require(p, "paths", tuple(k for k in Paths.__dataclass_fields__ if k not in OPTIONAL_PATHS))
     paths = Paths(**{k: Path(v) if v else None for k, v in p.items()})
 
     y = dict(_known(_section(raw, "youtube"), "youtube", YouTubeSettings))

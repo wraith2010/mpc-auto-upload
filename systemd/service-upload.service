@@ -23,8 +23,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# /mnt/mpcstream: finished recordings are moved out of the watch folder.
-ReadWritePaths=/srv/video /mnt/mpcstream /var/lib/service-upload
+# The watch folder (/mnt/mpcstream) is only read: recordings are never moved or changed.
+ReadWritePaths=/srv/video /var/lib/service-upload
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes

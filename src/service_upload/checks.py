@@ -22,7 +22,7 @@ def health_checks(cfg: Config) -> list[Check]:
         version = tool_version(exe)
         out.append(Check("Tools", name, version is not None, version or f"{exe} not found on PATH"))
     p = cfg.paths
-    for label, path in (("watch_dir", p.watch_dir), ("work_dir", p.work_dir), ("done_dir", p.done_dir)):
+    for label, path in (("watch_dir", p.watch_dir), ("work_dir", p.work_dir)):
         out.append(Check("Folders", label, path.is_dir(), str(path)))
     out.append(Check("Folders", "state dir", p.state_file.parent.is_dir(), str(p.state_file.parent)))
     out.append(Check("Assets", "intro_clip", p.intro_clip.is_file(), str(p.intro_clip)))

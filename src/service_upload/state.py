@@ -36,6 +36,7 @@ class Stage(str, Enum):
     UPLOADED = "uploaded"
     DONE = "done"
     HELD = "held"
+    SKIPPED = "skipped"  # already old when first seen: never processed unless released
 
 
 def utc_now_iso() -> str:

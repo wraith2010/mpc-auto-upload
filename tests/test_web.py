@@ -330,3 +330,25 @@ def test_no_deploy_info_is_fine(client, monkeypatch, tmp_path):
     monkeypatch.setattr(web, "BUILD_FILE", tmp_path / "missing.json")
     status, body = client.get("/system")
     assert status == 200 and "id=deploy" not in body
+
+
+def test_skipped_backlog_shown_and_releasable(tmp_path):
+    h = Harness(tmp_path)
+    h.now += 30 * 86400  # first install, a month after this recording
+    h.add(SUNDAY)
+    hist = History.for_config(h.cfg)
+    run_once(h.cfg, h.deps, hist)
+    hist.close()
+    c = Client(h.cfg)
+    try:
+        _, body = c.get("/recordings?show=skipped")
+        assert SUNDAY in body and "skipped" in body
+        _, queue = c.get("/recordings")
+        assert SUNDAY not in queue  # the backlog doesn't clutter the queue
+        _, page = c.get("/recording?" + urlencode({"name": SUNDAY}, quote_via=quote))
+        assert "Release" in page
+        status, r = c.post("/release", {"name": SUNDAY, "mode": "none"})
+        assert status == 200 and r["ok"], r
+        assert StateStore(h.cfg.paths.state_file).get(SUNDAY)["stage"] == "seen"
+    finally:
+        c.close()

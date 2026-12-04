@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from service_upload.state import StateStore
 SUNDAY = "2026-05-03 10-15-02.mp4"  # nominal start 898 s in, clock cut 838 s
 MONDAY = "2026-05-04 19-00-00.mp4"
 EARLY = "2026-05-03 06-00-00.mp4"
-NOW = 2_000_000_000.0
+NOW = datetime(2026, 5, 4, 12, 0).timestamp()  # the day after SUNDAY
 OLD = NOW - 3600  # mtime an hour before "now"
 
 
@@ -40,7 +41,6 @@ class Harness:
             paths=Paths(
                 watch_dir=root / "incoming",
                 work_dir=root / "work",
-                done_dir=root / "done",
                 state_file=root / "state" / "state.json",
                 intro_clip=root / "assets" / "intro.mp4",
                 preroll_reference=root / "assets" / "preroll.mp4",
@@ -112,9 +112,44 @@ def test_first_sight_waits_then_processes(h):
     out = h.run()[SUNDAY]
     assert out.status == "done" and out.message == "vid1"
     assert h.state(SUNDAY)["stage"] == "done"
-    assert (h.cfg.paths.done_dir / SUNDAY).exists()
-    assert not (h.cfg.paths.watch_dir / SUNDAY).exists()
+    assert (h.cfg.paths.watch_dir / SUNDAY).exists()  # the original is never moved
     assert not Path(h.state(SUNDAY)["render"]).exists()  # scratch render cleaned up
+
+
+def test_done_recording_left_in_place_is_not_processed_again(h):
+    h.add(SUNDAY)
+    h.run()
+    h.run()
+    for _ in range(3):
+        assert h.run()[SUNDAY].status == "done"
+    assert len(h.uploader.calls) == 1 and len(h.renders) == 1
+
+
+def test_backlog_is_skipped_not_uploaded(h):
+    h.now = NOW + 30 * 86400  # first install, a month after this recording
+    h.add(SUNDAY)
+    out = h.run()[SUNDAY]
+    assert out.status == "skipped" and "31 days old" in out.message
+    h.run()
+    assert h.renders == [] and h.uploader.calls == []
+    assert h.state(SUNDAY)["stage"] == "skipped"
+
+
+def test_skipped_recording_can_be_released(h):
+    h.now = NOW + 30 * 86400
+    h.add(SUNDAY)
+    h.run()
+    release(h.cfg, SUNDAY, 900.0)
+    h.run()
+    assert h.renders[0].trim_seconds == 900.0
+    assert h.state(SUNDAY)["stage"] == "done"
+
+
+def test_recent_recording_is_not_skipped(h):
+    h.now = NOW + 5 * 86400  # 6 days old: within max_age_days (7)
+    h.add(SUNDAY)
+    h.run()
+    assert h.run()[SUNDAY].status == "done"
 
 
 def test_growing_file_is_not_processed(h):

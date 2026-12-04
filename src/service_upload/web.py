@@ -135,6 +135,7 @@ EVENT_CLASS = {
     "done": "muted",
     "error": "bad",
     "released": "info",
+    "skipped": "muted",
 }
 STAGE_STYLE = {  # stage -> (label, badge class)
     "new": ("new", "info"),
@@ -145,6 +146,7 @@ STAGE_STYLE = {  # stage -> (label, badge class)
     "held": ("held", "warn"),
     "error": ("failing", "bad"),
     "ignored": ("ignored", "muted"),
+    "skipped": ("skipped", "muted"),
 }
 TRIM_LABEL = {"audio": "audio", "clock": "clock fallback", "manual": "manual", "none": "no trim"}
 TRIM_CLASS = {"audio": "ok", "clock": "warn", "manual": "info", "none": "muted"}
@@ -303,6 +305,9 @@ def _note(cfg: Config, row: dict, now: float, min_age: float) -> str:
         return "Not a recording name (YYYY-MM-DD HH-MM-SS.mp4): left alone."
     if stage == "held":
         return e(rec.get("reason") or "held for review")
+    if stage == "skipped":
+        return "Already old when first seen, so not uploaded (it may be from before the uploader). Release it to process it."
+
     if rec.get("last_error") and stage != "done":
         tries = f"attempt {rec.get('attempts', 1)} of {cfg.watch.max_attempts}"
         return f"Failed ({e(tries)}), retried next run: {e(rec['last_error'])}"
@@ -1047,9 +1052,10 @@ class App:
         rows = recordings(self.cfg, self.store())
         show = q.get("show", "queue")
         views = {
-            "queue": ("Queue", lambda r: r["stage"] != "done"),
+            "queue": ("Queue", lambda r: r["stage"] not in ("done", "skipped")),
             "attention": ("Needs attention", lambda r: r["attention"]),
             "done": ("Uploaded", lambda r: r["stage"] == "done"),
+            "skipped": ("Skipped", lambda r: r["stage"] == "skipped"),
             "all": ("All", lambda r: True),
         }
         if show not in views:
@@ -1068,6 +1074,7 @@ class App:
             "queue": "Nothing waiting. New recordings appear here as soon as they land in the watch folder.",
             "attention": "<b>All clear.</b> Nothing held or failing.",
             "done": "Nothing uploaded yet.",
+            "skipped": "Nothing skipped. Recordings already old when first seen would be listed here.",
             "all": "No recordings yet.",
         }[show]
         body = head(
@@ -1120,7 +1127,7 @@ class App:
         if rec.get("last_error") and r["stage"] != "done":
             facts.append(fact("Last error", f"attempt {e(rec.get('attempts', 1))}", e(rec["last_error"])))
 
-        where = self.cfg.paths.done_dir if r["stage"] == "done" else self.cfg.paths.watch_dir
+        where = self.cfg.paths.watch_dir
         body = [
             flash(q),
             head(
@@ -1132,6 +1139,12 @@ class App:
         if r["stage"] == "held":
             body.append(
                 f"<div class='alert warn'>{icon('alert')}<div><b>Held for review.</b> {r['note']}</div></div>"
+                f"<div class=rv><div class=rv-actions style='padding-left:20px'>"
+                f"{self.release_form(name, r).replace('data-async', 'data-async data-reload')}</div></div>"
+            )
+        elif r["stage"] == "skipped":
+            body.append(
+                f"<div class='alert'>{icon('alert')}<div><b>Skipped.</b> {r['note']}</div></div>"
                 f"<div class=rv><div class=rv-actions style='padding-left:20px'>"
                 f"{self.release_form(name, r).replace('data-async', 'data-async data-reload')}</div></div>"
             )
@@ -1409,7 +1422,6 @@ class App:
         folders = [
             ("Incoming", cfg.paths.watch_dir),
             ("Scratch renders", cfg.paths.work_dir),
-            ("Done (originals)", cfg.paths.done_dir),
         ]
         body.append(
             "<h2>Folders</h2><div class='panel scroll'><table><thead><tr><th>Folder</th><th>Path</th>"

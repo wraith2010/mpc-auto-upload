@@ -44,7 +44,7 @@ if ! mountpoint -q "$VIDEO_ROOT"; then
 fi
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
 install -d -m 0755 "$CONFIG_DIR" "$INSTALL_DIR"
-for d in work "done" assets; do
+for d in work assets; do
     if ! install -d -m 0775 -o "$SERVICE_USER" -g "$SERVICE_USER" "$VIDEO_ROOT/$d"; then
         warn "could not create/chown $VIDEO_ROOT/$d (on an unprivileged CT, fix ownership from the host with the mapped uid)"
     fi
@@ -52,7 +52,7 @@ done
 
 if [[ ! -d "$WATCH_DIR" ]]; then
     warn "$WATCH_DIR doesn't exist. It should be the NAS share, bind-mounted from the host:"
-    warn "  pct set <ctid> -mpN /mnt/nas/mpcstream,mp=$WATCH_DIR,backup=0   (then restart the CT)"
+    warn "  pct set <ctid> -mpN /mnt/nas/mpcstream,mp=$WATCH_DIR,backup=0,ro=1   (then restart the CT)"
 elif ! mountpoint -q "$WATCH_DIR"; then
     warn "$WATCH_DIR is a plain folder, not the NAS share bind-mounted from the host"
 fi

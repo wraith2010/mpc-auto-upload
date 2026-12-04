@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import shutil
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -178,14 +177,11 @@ def _decide(run: _Run, path: Path, plan: Plan, rec: dict) -> TrimDecision:
 
 
 def _finish(run: _Run, name: str, rec: dict) -> None:
-    src = run.cfg.paths.watch_dir / name
-    if src.exists():
-        run.cfg.paths.done_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(run.cfg.paths.done_dir / name))
+    """Delete the render; the original stays where OBS put it. The state file records it as done."""
     if rec.get("render"):
         Path(rec["render"]).unlink(missing_ok=True)
     run.store.update(name, stage=Stage.DONE, done_at=time.time())
-    run.event(name, "done", "original moved to the done folder", {"video_id": rec.get("video_id")})
+    run.event(name, "done", "render cleaned up; original left in place", {"video_id": rec.get("video_id")})
 
 
 def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
@@ -193,8 +189,17 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
     rec = store.get(name) or {}
     stage = Stage(rec["stage"]) if rec.get("stage") else None
 
-    if stage in (Stage.DONE, Stage.HELD):
+    if stage in (Stage.DONE, Stage.HELD, Stage.SKIPPED):
         return Outcome(name, stage.value)
+
+    if stage is None:
+        age_days = (run.deps.clock() - plan.recorded_at.timestamp()) / 86400
+        if age_days > cfg.watch.max_age_days:
+            reason = f"already {age_days:.0f} days old when first seen; release it to process it"
+            st = path.stat()
+            store.update(name, stage=Stage.SKIPPED, reason=reason, size=st.st_size, mtime=st.st_mtime)
+            run.event(name, "skipped", reason)
+            return Outcome(name, "skipped", reason)
 
     if stage in (None, Stage.SEEN):
         now = run.deps.clock()
@@ -339,7 +344,7 @@ def _scan(run: _Run, outcomes: list[Outcome]) -> None:
         except Exception as exc:
             outcomes.append(_record_failure(run, path.name, exc))
 
-    # Uploaded but cleanup interrupted after the original was moved.
+    # Uploaded, but the original has since gone from the watch folder: just clean up.
     for name, rec in run.store.items():
         if rec.get("stage") == Stage.UPLOADED.value and not (cfg.paths.watch_dir / name).exists():
             _finish(run, name, rec)
@@ -347,14 +352,14 @@ def _scan(run: _Run, outcomes: list[Outcome]) -> None:
 
 
 def release(cfg: Config, name: str, trim_seconds: float, via: str = "command line") -> dict:
-    """Clear a hold so the next run processes ``name`` with a manual trim."""
+    """Clear a hold (or a skip) so the next run processes ``name`` with a manual trim."""
     with _run_lock(cfg.paths.state_file):
         store = StateStore(cfg.paths.state_file)
         rec = store.get(name)
         if rec is None:
             raise KeyError(f"{name} is not in the state file")
-        if rec.get("stage") != Stage.HELD.value:
-            raise ValueError(f"{name} is {rec.get('stage')}, not held")
+        if rec.get("stage") not in (Stage.HELD.value, Stage.SKIPPED.value):
+            raise ValueError(f"{name} is {rec.get('stage')}, not held or skipped")
         src = cfg.paths.watch_dir / name
         st = src.stat()
         store.update(
