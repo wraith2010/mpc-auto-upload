@@ -50,3 +50,7 @@ ignore = [
     "RUF001",  # en dash in default title template is intentional
     "UP042",   # keep (str, Enum): StrEnum changes str() output
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# Inline CSS/JS and SVG path strings: wrapping them hurts more than it helps.
+"src/service_upload/web.py" = ["E501"]

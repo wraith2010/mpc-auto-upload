@@ -1,0 +1,30 @@
+[Unit]
+Description=Service uploader dashboard (runs, recordings, logs)
+Documentation=file:///opt/service-upload/README.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=svcupload
+Group=svcupload
+Environment=SERVICE_UPLOAD_CONFIG=/etc/service-upload/config.yaml
+# WEB_PASSWORD=... turns on basic auth (any username). Optional; see the README.
+EnvironmentFile=-/etc/service-upload/env
+ExecStart=/opt/service-upload/venv/bin/service-upload web
+Restart=on-failure
+RestartSec=5
+
+# Hardening. It only reads the video folders; releasing a held recording
+# writes state.json and history.db, which live in the state directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/service-upload
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

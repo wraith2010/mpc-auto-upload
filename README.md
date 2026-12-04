@@ -125,10 +125,13 @@ src/service_upload/
   render.py      ffmpeg command (trim, intro, eq, loudnorm)
   upload.py      YouTube resumable upload (unlisted)
   pipeline.py    one pass over the watch folder
+  history.py     run history for the dashboard (SQLite next to state.json)
+  checks.py      health checks shared by `check` and the dashboard
+  web.py         the dashboard (`service-upload web`)
   cli.py         `service-upload` entry point
   authorize.py   `service-upload-authorize` (one-time, on a desktop)
-systemd/         service + 15-minute timer
-deploy/          install.sh for the container
+systemd/         service + 15-minute timer, dashboard service
+deploy/          install.sh for the container, polkit rule for Run now
 docs/            lxc-spec.md: container spec and reasoning
 tests/           pytest suite (synthetic audio; no real recordings)
 ```
@@ -191,7 +194,8 @@ The script installs ffmpeg and Python, creates `svcupload`, creates the
 directories, installs into a venv at `/opt/service-upload/venv`, and writes
 `/etc/service-upload/config.yaml` from
 [config.example.yaml](config.example.yaml) if none exists. It also installs
-the systemd units. Re-running it is safe; it upgrades in place.
+the systemd units, and starts the dashboard. Re-running it is safe; it
+upgrades in place.
 
 Then copy in the four files it asks for:
 
@@ -211,6 +215,42 @@ OBS must record to `/srv/video/incoming`, either directly or through a share
 or sync job, with its default filename format (`%CCYY-%MM-%DD %hh-%mm-%ss`)
 and the `.mp4` container.
 
+## Dashboard
+
+`service-upload-web` serves a dashboard on the container at
+**`http://<container-ip>:8086/`**. It shows everything the pipeline is doing:
+
+| Page | What's on it |
+|---|---|
+| Overview | Anything that needs you (held recordings, with a form to release them), the queue, last upload, next service, how recent trims were found, errors this week, recent activity |
+| Recordings | Every recording and its stage; open one for its trim, detection result, YouTube link and full history |
+| Runs | Every timer run that did something, with counts; open one for its events and log |
+| Logs | The last 500 log lines across runs, or only warnings and errors |
+| System | Timer and service state, disk space, YouTube sign-in, the same checks as `service-upload check`, settings |
+
+**Run now** in the sidebar starts `service-upload.service` straight away
+instead of waiting up to 15 minutes. That relies on the polkit rule in
+[deploy/50-service-upload.rules](deploy/50-service-upload.rules), which lets
+`svcupload` start that one unit and nothing else. `install.sh` installs it if
+polkit is present (`apt-get install polkitd`).
+
+**Password.** The dashboard is open to anyone who can reach the port. To
+require a password, set it in `/etc/service-upload/env`:
+
+```
+WEB_PASSWORD=something-long
+```
+
+then `systemctl restart service-upload-web`. The browser asks for a
+username and password; any username works. The dashboard has no TLS, so keep it
+on the church LAN or behind a VPN and don't forward the port.
+
+History is kept in `/var/lib/service-upload/history.db` for
+`dashboard.history_days` (365). Runs that found nothing are kept for 7 days.
+The pipeline works without it: if the database can't be opened, runs carry on
+and only the dashboard loses that run. Times are shown in the container's
+timezone, so set it to local time (`timedatectl set-timezone America/New_York`).
+
 ## Operate
 
 ```bash
@@ -218,6 +258,7 @@ service-upload check            # ffmpeg/ffprobe, paths, credentials
 service-upload status           # every recording and its stage
 service-upload run              # one pass now (what the timer runs)
 journalctl -u service-upload -e # logs
+service-upload web              # the dashboard, in the foreground (normally the unit runs it)
 systemctl list-timers service-upload.timer
 ```
 
@@ -232,8 +273,9 @@ service-upload release "2026-05-03 10-15-02.mp4" --trim 1104   # seconds to cut
 service-upload release "2026-05-03 10-15-02.mp4" --no-trim
 ```
 
-It's processed on the next timer run. A recording that fails 3 times
-(render or upload) is also held.
+Or use the form on the dashboard's Overview page. It's processed on the
+next timer run. A recording that fails 3 times in a row (render or upload)
+is also held.
 
 **After each upload**, open YouTube Studio, check the video and publish it.
 

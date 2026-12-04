@@ -1,0 +1,1560 @@
+"""Web dashboard: what's queued, what's been uploaded, every run with its log, and system health.
+
+    service-upload web            # what service-upload-web.service runs
+
+Standard library only, styled to match the plex-filer dashboard. Set
+WEB_PASSWORD (in /etc/service-upload/env) to require a login: any user name,
+that password. POSTs must come from the dashboard's own pages.
+
+Buttons work in place: the page's script POSTs with Accept: application/json and
+gets {"msg": ..., "err": ...} back; without the script, forms fall back to a
+redirect with the message in the query string.
+"""
+
+from __future__ import annotations
+
+import base64
+import hmac
+import html
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from datetime import datetime, timedelta
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+
+from . import __version__
+from .checks import health_checks
+from .config import Config
+from .decision import FILENAME_RE, plan_recording
+from .history import History
+from .pipeline import fmt_seconds, release
+from .state import StateStore
+
+log = logging.getLogger("service_upload.web")
+
+SERVICE, TIMER = "service-upload.service", "service-upload.timer"
+MAX_BODY = 16 * 1024
+
+
+# ------------------------------------------------------------------ helpers
+def e(v) -> str:
+    return "" if v is None else html.escape(str(v), quote=True)
+
+
+def when(ts: float | None) -> str:
+    """A timestamp the page's script turns into local time + 'x min ago'."""
+    if not ts:
+        return "<span class=dim>–</span>"
+    return f'<time data-ts="{ts:.0f}">{time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))}</time>'
+
+
+def duration(a: float | None, b: float | None) -> str:
+    if not (a and b):
+        return "–"
+    s = int(b - a)
+    if s >= 3600:
+        return f"{s // 3600}h {s % 3600 // 60:02d}m"
+    return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def size(n: int | None) -> str:
+    if not n:
+        return "–"
+    if n >= 1 << 40:
+        return f"{n / (1 << 40):.2f} TB"
+    if n >= 1 << 30:
+        return f"{n / (1 << 30):.1f} GB"
+    if n >= 1 << 20:
+        return f"{n / (1 << 20):.0f} MB"
+    return f"{n / 1024:.0f} KB"
+
+
+def iso_ts(v: str | None) -> float | None:
+    if not v:
+        return None
+    try:
+        return datetime.fromisoformat(v).timestamp()
+    except ValueError:
+        return None
+
+
+def studio_url(video_id: str) -> str:
+    return f"https://studio.youtube.com/video/{quote(video_id)}/edit"
+
+
+def parse_trim(text: str) -> float:
+    """'13:58' -> 838, '1:02:05' -> 3725, '838' -> 838."""
+    text = text.strip()
+    if not re.fullmatch(r"\d+(\.\d+)?|\d+:\d{1,2}(:\d{1,2})?", text):
+        raise ValueError(f"'{text}' isn't a time: use seconds (838) or minutes:seconds (13:58)")
+    parts = [float(p) for p in text.split(":")]
+    secs = 0.0
+    for p in parts:
+        secs = secs * 60 + p
+    return secs
+
+
+def rec_url(name: str) -> str:
+    return "/recording?" + urlencode({"name": name}, quote_via=quote)
+
+
+EVENT_CLASS = {
+    "new": "info",
+    "held": "warn",
+    "rendered": "info",
+    "uploaded": "ok",
+    "done": "muted",
+    "error": "bad",
+    "released": "info",
+}
+STAGE_STYLE = {  # stage -> (label, badge class)
+    "new": ("new", "info"),
+    "seen": ("waiting", "info"),
+    "rendered": ("rendered", "info"),
+    "uploaded": ("uploaded", "ok"),
+    "done": ("uploaded", "ok"),
+    "held": ("held", "warn"),
+    "error": ("failing", "bad"),
+    "ignored": ("ignored", "muted"),
+}
+TRIM_LABEL = {"audio": "audio", "clock": "clock fallback", "manual": "manual", "none": "no trim"}
+TRIM_CLASS = {"audio": "ok", "clock": "warn", "manual": "info", "none": "muted"}
+
+
+def badge(text: str, cls: str | None = None, label: str | None = None) -> str:
+    return f'<span class="badge {cls or EVENT_CLASS.get(text, "muted")}">{e(label or text)}</span>'
+
+
+def systemd_state() -> dict[str, dict[str, str]]:
+    """{unit: {property: value}} for the uploader's service and timer; {} when systemd isn't there."""
+    try:
+        r = subprocess.run(
+            [
+                "systemctl",
+                "show",
+                SERVICE,
+                TIMER,
+                "--timestamp=unix",
+                "-p",
+                "Id",
+                "-p",
+                "ActiveState",
+                "-p",
+                "NextElapseUSecRealtime",
+                "-p",
+                "LastTriggerUSec",
+                "-p",
+                "ExecMainStartTimestamp",
+                "-p",
+                "Result",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    units: dict[str, dict[str, str]] = {}
+    for block in r.stdout.strip().split("\n\n"):
+        props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if "Id" in props:
+            units[props["Id"]] = props
+    return units
+
+
+def unix_ts(v: str | None) -> float | None:
+    if v and v.startswith("@"):
+        try:
+            return float(v[1:])
+        except ValueError:
+            return None
+    return None
+
+
+def next_service(cfg: Config, now: datetime | None = None) -> datetime:
+    now = now or datetime.now()
+    s = cfg.schedule
+    day = now.date() + timedelta(days=(s.service_weekday - now.weekday()) % 7)
+    at = datetime.combine(day, s.service_time)
+    return at if at > now else at + timedelta(days=7)
+
+
+def folder_usage(path: Path) -> tuple[int, int]:
+    """(files, bytes) directly inside ``path``."""
+    n = total = 0
+    try:
+        for p in path.iterdir():
+            if p.is_file():
+                n += 1
+                total += p.stat().st_size
+    except OSError:
+        pass
+    return n, total
+
+
+# --------------------------------------------------------------- recordings
+def recordings(cfg: Config, store: StateStore, now: float | None = None) -> list[dict]:
+    """Every recording the uploader knows about or can see, with what's happening to it.
+
+    Merges state.json with the watch folder, so files the next run will pick up
+    (and files it will ignore) show too.
+    """
+    now = time.time() if now is None else now
+    min_age = cfg.watch.min_age_minutes * 60
+    rows: dict[str, dict] = {}
+    for name, rec in store.items():
+        rows[name] = {"name": name, "rec": rec, "stage": rec.get("stage", "seen")}
+
+    watch = cfg.paths.watch_dir
+    try:
+        files = sorted(p for p in watch.iterdir() if p.is_file()) if watch.is_dir() else []
+    except OSError:
+        files = []
+    for p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        row = rows.setdefault(p.name, {"name": p.name, "rec": {}, "stage": "new"})
+        row["file"] = {"size": st.st_size, "mtime": st.st_mtime}
+        if plan_recording(p.name, cfg.schedule) is None:
+            row["stage"] = "ignored"
+
+    out = []
+    for row in rows.values():
+        rec, stage, f = row["rec"], row["stage"], row.get("file")
+        m = FILENAME_RE.match(row["name"])
+        try:
+            row["recorded"] = datetime(*(int(g) for g in m.groups())).timestamp() if m else None
+        except ValueError:
+            row["recorded"] = None
+        row["size"] = (f or {}).get("size") or rec.get("size")
+        failing = bool(rec.get("last_error")) and stage not in ("held", "done")
+        row["display"] = "error" if failing else stage
+        row["attention"] = stage == "held" or failing
+        row["note"] = _note(cfg, row, now, min_age)
+        row["active"] = stage in ("new", "seen", "rendered", "uploaded")
+        out.append(row)
+
+    def key(r):
+        group = 0 if r["attention"] else 1 if r["active"] else 3 if r["stage"] == "ignored" else 2
+        return (group, -(r["recorded"] or 0), r["name"])
+
+    return sorted(out, key=key)
+
+
+def _note(cfg: Config, row: dict, now: float, min_age: float) -> str:
+    rec, stage, f = row["rec"], row["stage"], row.get("file")
+    if stage == "ignored":
+        return "Not a recording name (YYYY-MM-DD HH-MM-SS.mp4): left alone."
+    if stage == "held":
+        return e(rec.get("reason") or "held for review")
+    if rec.get("last_error") and stage != "done":
+        tries = f"attempt {rec.get('attempts', 1)} of {cfg.watch.max_attempts}"
+        return f"Failed ({e(tries)}), retried next run: {e(rec['last_error'])}"
+    if stage == "new":
+        return "Seen for the first time on the next run."
+    if stage == "seen":
+        if f is None:
+            return "File has left the watch folder."
+        if f["size"] != rec.get("size"):
+            return "Still growing since the last check: OBS may still be recording."
+        ready_at = f["mtime"] + min_age
+        if ready_at > now:
+            return f"Too new: ready {when(ready_at)}."
+        if rec.get("release"):
+            return "Released: renders on the next run with a manual trim."
+        return "Stable: renders on the next run."
+    if stage == "rendered":
+        return "Rendered; uploads on the next run."
+    if stage == "uploaded":
+        return "On YouTube; cleanup finishes on the next run."
+    if stage == "done":
+        return e(rec.get("title") or "")
+    return ""
+
+
+def trim_cell(rec: dict) -> str:
+    if "trim_seconds" not in rec:
+        return '<span class="dim">–</span>'
+    src = rec.get("trim_source", "none")
+    t = "" if src == "none" else f"<b>{fmt_seconds(rec['trim_seconds'])}</b> "
+    return f"{t}{badge(src, TRIM_CLASS.get(src), TRIM_LABEL.get(src, src))}"
+
+
+def video_cell(rec: dict) -> str:
+    vid = rec.get("video_id")
+    if not vid:
+        return '<span class="dim">–</span>'
+    return f'<a href="{e(studio_url(vid))}" target=_blank rel=noopener>{e(vid)}</a>'
+
+
+# -------------------------------------------------------------------- icons
+def icon(name: str, cls: str = "ic") -> str:
+    paths = {
+        "overview": '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>'
+        '<rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+        "video": '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3"/>',
+        "runs": '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+        "logs": '<path d="M4 6h16M4 12h16M4 18h10"/>',
+        "system": '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/>'
+        '<path d="M7 7.5h.01M7 16.5h.01"/>',
+        "upload": '<path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
+        "calendar": '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+        "wave": '<path d="M2 12h2l2-6 3 12 3-9 2 6 2-3h6"/>',
+        "pending": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+        "play": '<path d="M7 4.5v15l12-7.5z" fill="currentColor"/>',
+        "check": '<path d="M20 6 9 17l-5-5"/>',
+        "alert": '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9'
+        'a2 2 0 0 0-3.4 0z"/>',
+        "arrow": '<path d="M5 12h14M13 6l6 6-6 6"/>',
+        "retry": '<path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/>'
+        '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 21v-5h5"/>',
+        "terminal": '<path d="m4 17 6-6-6-6M12 19h8"/>',
+        "external": '<path d="M14 4h6v6M20 4l-9 9"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>',
+    }
+    return (
+        f'<svg class="{cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+        f'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{paths[name]}</svg>'
+    )
+
+
+# ------------------------------------------------------------------- layout
+# Same tile as plex-filer's (violet-to-pink rounded square), with an upload arrow.
+FAVICON = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0" stop-color="#7b6cff"/><stop offset="1" stop-color="#c56bff"/></linearGradient></defs>'
+    '<rect width="32" height="32" rx="8" fill="url(#g)"/>'
+    '<path d="M16 21V10M11.5 14.5 16 10l4.5 4.5M10 23.5h12" fill="none" stroke="#fff" stroke-width="2.6" '
+    'stroke-linecap="round" stroke-linejoin="round"/></svg>'
+)
+
+CSS = """
+:root{color-scheme:light dark;
+--bg:#f4f5f9;--surface:#fff;--surface2:#f0f2f7;--line:#e2e5ee;--line2:#d5d9e4;--text:#151821;--muted:#677089;--dim:#9aa1b4;
+--accent:#6a5cff;--accent2:#8a7dff;--accent-ink:#fff;--ok:#119a62;--warn:#c27a06;--bad:#df3f3a;--info:#2f78e6;
+--shadow:0 1px 2px rgba(16,24,40,.05),0 4px 16px rgba(16,24,40,.05);--radius:14px}
+@media (prefers-color-scheme:dark){:root{
+--bg:#0c0e13;--surface:#14171f;--surface2:#1a1e28;--line:#232836;--line2:#2e3445;--text:#e8eaf0;--muted:#8d95aa;--dim:#5d6579;
+--accent:#8b7cff;--accent2:#a99dff;--accent-ink:#fff;--ok:#3ecf8e;--warn:#f3b04a;--bad:#ff6b6b;--info:#62a6ff;
+--shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.25)}}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{font:14px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);
+-webkit-font-smoothing:antialiased;font-feature-settings:"tnum" 1,"cv11" 1}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.ic{width:18px;height:18px;flex:none}
+code{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;background:var(--surface2);
+padding:1px 5px;border-radius:5px;border:1px solid var(--line)}
+
+/* shell */
+.app{display:grid;grid-template-columns:236px 1fr;min-height:100vh}
+.side{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:6px;padding:18px 14px;
+background:var(--surface);border-right:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 16px;color:var(--text);font-weight:650;font-size:15px;letter-spacing:-.01em}
+.brand:hover{text-decoration:none}
+.logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;color:#fff;
+background:linear-gradient(135deg,var(--accent),#c56bff);box-shadow:0 4px 14px color-mix(in srgb,var(--accent) 40%,transparent)}
+.logo .ic{width:15px;height:15px}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav a{display:flex;align-items:center;gap:11px;padding:8px 10px;border-radius:9px;color:var(--muted);font-weight:500}
+.nav a:hover{background:var(--surface2);color:var(--text);text-decoration:none}
+.nav a.on{background:color-mix(in srgb,var(--accent) 13%,transparent);color:var(--text)}
+.nav a.on .ic{color:var(--accent)}
+.nav .count{margin-left:auto;min-width:22px;padding:0 7px;border-radius:20px;font-size:12px;font-weight:600;text-align:center;
+background:color-mix(in srgb,var(--warn) 18%,transparent);color:var(--warn)}
+.nav .count:empty,.nav .count[data-n="0"]{display:none}
+.side-foot{margin-top:auto;display:flex;flex-direction:column;gap:10px}
+.status{display:flex;gap:11px;align-items:flex-start;padding:12px;border-radius:12px;background:var(--surface2);border:1px solid var(--line)}
+.status .dot{width:9px;height:9px;border-radius:50%;margin-top:6px;background:var(--dim);flex:none;position:relative}
+.status[data-state=idle] .dot{background:var(--ok)}
+.status[data-state=off] .dot{background:var(--warn)}
+.status[data-state=running] .dot,.status[data-state=starting] .dot{background:var(--info)}
+.status[data-state=running] .dot::after,.status[data-state=starting] .dot::after{content:"";position:absolute;inset:-4px;border-radius:50%;
+border:2px solid var(--info);animation:ping 1.4s cubic-bezier(0,0,.2,1) infinite}
+@keyframes ping{75%,100%{transform:scale(1.9);opacity:0}}
+.status .t{font-weight:600}.status .s{color:var(--muted);font-size:12.5px}
+.build{color:var(--dim);font-size:12px;padding:0 4px}
+.main{min-width:0}
+main{padding:30px 36px 60px;max-width:1240px}
+
+/* progress bar */
+.progress{position:fixed;top:0;left:0;right:0;height:2px;z-index:50;overflow:hidden;opacity:0;transition:opacity .2s}
+.progress.on{opacity:1}
+.progress::before{content:"";position:absolute;inset:0;width:40%;background:linear-gradient(90deg,transparent,var(--accent),transparent);
+animation:slide 1.1s ease-in-out infinite}
+@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(260%)}}
+
+/* page head */
+.head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px;flex-wrap:wrap}
+h1{font-size:24px;line-height:1.2;letter-spacing:-.02em;margin:0;font-weight:680;word-break:break-word}
+.sub{color:var(--muted);margin:4px 0 0}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;margin:34px 0 12px}
+
+/* stat cards */
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:14px}
+.stat{position:relative;display:block;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
+padding:16px 18px;box-shadow:var(--shadow);color:var(--text);transition:border-color .15s,transform .15s;min-width:0}
+a.stat:hover{text-decoration:none;border-color:var(--line2);transform:translateY(-1px)}
+.stat .k{color:var(--muted);font-size:12.5px;font-weight:500}
+.stat .v{font-size:28px;font-weight:680;letter-spacing:-.02em;margin-top:6px;line-height:1.15}
+.stat .v.sm{font-size:20px;padding-top:5px}
+.stat .s{color:var(--muted);font-size:12.5px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.stat .ic{position:absolute;right:16px;top:16px;color:var(--dim)}
+.stat.warn{border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}.stat.warn .v,.stat.warn .ic{color:var(--warn)}
+.stat.bad{border-color:color-mix(in srgb,var(--bad) 45%,var(--line))}.stat.bad .v,.stat.bad .ic{color:var(--bad)}
+.stat.ok .ic{color:var(--ok)}
+
+/* panels & tables */
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+.panel.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:11px 16px;vertical-align:top}
+th{font-size:12px;color:var(--muted);font-weight:500;border-bottom:1px solid var(--line);background:var(--surface);white-space:nowrap}
+td{border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+tbody tr{transition:background .12s}tbody tr:hover{background:var(--surface2)}
+td.num,th.num{text-align:right;white-space:nowrap}
+td.when{white-space:nowrap;color:var(--muted)}
+td.when a{color:inherit}
+td.nowrap{white-space:nowrap}
+tr.ignored td{opacity:.6}
+.zero{color:var(--dim)}
+.path{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;word-break:break-all}
+.dim{color:var(--dim)}.muted{color:var(--muted)}
+.note{color:var(--muted);font-size:13px;margin-top:2px}
+.fname{font-weight:600;word-break:break-all}
+a.fname{color:var(--text)}
+
+/* badges */
+.badge{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:20px;font-size:12px;font-weight:550;white-space:nowrap;
+color:var(--muted);background:color-mix(in srgb,currentColor 13%,transparent)}
+.badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.badge.ok{color:var(--ok)}.badge.warn{color:var(--warn)}.badge.bad{color:var(--bad)}.badge.info{color:var(--info)}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);padding:2px 8px;border-radius:7px;background:var(--surface2);border:1px solid var(--line)}
+.chip .ic{width:13px;height:13px}
+
+/* buttons & inputs */
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;font:inherit;font-weight:550;font-size:13.5px;
+height:34px;padding:0 14px;border-radius:9px;border:1px solid var(--line2);background:var(--surface);color:var(--text);cursor:pointer;
+transition:background .15s,border-color .15s,box-shadow .15s,transform .05s,opacity .15s;white-space:nowrap}
+button:hover{background:var(--surface2)}
+button:active{transform:translateY(1px)}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:none;box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 35%,transparent)}
+button .ic{width:15px;height:15px}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);
+box-shadow:0 2px 10px color-mix(in srgb,var(--accent) 35%,transparent)}
+button.primary:hover{background:var(--accent2);border-color:var(--accent2)}
+button.ghost{border-color:transparent;background:transparent;color:var(--muted)}
+button.ghost:hover{background:var(--surface2);color:var(--text)}
+button.armed{background:var(--warn);border-color:var(--warn);color:#fff}
+button.block{width:100%}
+button:disabled{opacity:.55;cursor:default;transform:none}
+.spin{width:14px;height:14px;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:rot .7s linear infinite;flex:none}
+@keyframes rot{to{transform:rotate(360deg)}}
+input{font:inherit;font-size:13.5px;height:34px;padding:0 11px;border-radius:9px;border:1px solid var(--line2);background:var(--surface);color:var(--text);
+transition:border-color .15s,box-shadow .15s}
+input::placeholder{color:var(--dim)}
+input:focus{border-color:var(--accent)}
+.group{display:inline-flex}
+.group input{border-top-right-radius:0;border-bottom-right-radius:0;border-right:0;width:120px}
+.group button{border-top-left-radius:0;border-bottom-left-radius:0}
+
+/* attention cards */
+.rv{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);margin-bottom:16px;
+overflow:hidden;transition:opacity .3s,transform .3s,max-height .35s ease,margin .35s ease,border-color .2s}
+.rv.busy{border-color:color-mix(in srgb,var(--accent) 50%,var(--line))}
+.rv.gone{opacity:0;transform:translateX(24px) scale(.98);max-height:0!important;margin-bottom:0;border-width:0}
+.rv-head{padding:16px 20px 0;display:flex;gap:14px;align-items:flex-start}
+.rv-ic{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;background:var(--surface2);color:var(--muted);flex:none}
+.rv-ic.warn{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent)}
+.rv-ic.bad{color:var(--bad);background:color-mix(in srgb,var(--bad) 12%,transparent)}
+.rv-title{min-width:0;flex:1}
+.meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:6px;color:var(--muted);font-size:12.5px}
+.rv-body{padding:12px 20px 4px 72px}
+.problem{color:var(--text);margin:0 0 10px}
+.rv-actions{display:flex;flex-wrap:wrap;gap:8px;padding:10px 20px 16px 72px;align-items:center}
+.rv-actions form{margin:0}
+.rv-actions .lbl{color:var(--muted);font-size:12.5px}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.fact{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 14px;min-width:0;box-shadow:var(--shadow)}
+.fact .k{font-size:11.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:600;margin-bottom:5px}
+.fact .v{display:flex;align-items:center;gap:8px;flex-wrap:wrap;word-break:break-word}
+.fact .n{color:var(--muted);font-size:12.5px;margin-top:4px;word-break:break-word}
+pre{background:var(--surface2);border:1px solid var(--line);border-radius:9px;padding:9px 12px;overflow-x:auto;font-size:12.5px;margin:4px 0 12px;
+font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace}
+.cmd-label{color:var(--muted);font-size:12.5px}
+
+/* bars */
+.bar{height:8px;border-radius:8px;background:var(--line2);overflow:hidden;margin-top:10px}
+.bar span{display:block;height:100%;border-radius:8px;background:var(--accent)}
+.bar.warn span{background:var(--warn)}.bar.bad span{background:var(--bad)}
+.dots{display:flex;gap:5px;margin-top:10px}
+.dots i{width:12px;height:12px;border-radius:4px;background:var(--line2)}
+.dots i.ok{background:var(--ok)}.dots i.warn{background:var(--warn)}.dots i.info{background:var(--info)}.dots i.muted{background:var(--dim)}
+
+/* misc */
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.seg{display:inline-flex;background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:3px;flex-wrap:wrap}
+.seg a{padding:5px 12px;border-radius:7px;color:var(--muted);font-weight:500;font-size:13px}
+.seg a.on{background:var(--surface);color:var(--text);box-shadow:var(--shadow)}
+.seg a:hover{text-decoration:none;color:var(--text)}
+.seg a .n{color:var(--dim);margin-left:4px}
+.empty{display:flex;flex-direction:column;align-items:center;gap:8px;color:var(--muted);padding:44px 20px;text-align:center;
+background:var(--surface);border:1px dashed var(--line2);border-radius:var(--radius)}
+.empty .ic{width:28px;height:28px;color:var(--ok)}
+.empty.small{padding:22px}
+.alert{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border-radius:11px;margin-bottom:18px;
+background:color-mix(in srgb,var(--bad) 10%,transparent);border:1px solid color-mix(in srgb,var(--bad) 35%,transparent);color:var(--text)}
+.alert.warn{background:color-mix(in srgb,var(--warn) 10%,transparent);border-color:color-mix(in srgb,var(--warn) 35%,transparent)}
+.alert .ic{color:var(--bad);margin-top:1px}.alert.warn .ic{color:var(--warn)}
+.errors li{margin:4px 0}
+.log{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.65;
+background:#0b0d12;color:#cfd5e2;border-radius:var(--radius);padding:14px 0;overflow-x:auto;border:1px solid var(--line)}
+.log div{padding:0 16px;white-space:pre-wrap;word-break:break-all}
+.log div:hover{background:rgba(255,255,255,.04)}
+.log .t{color:#5d6579}.log .lv{display:inline-block;width:68px;color:#7f8aa3}
+.log a.r{color:#7f8aa3;display:inline-block;width:62px}
+.log .WARNING .lv,.log .WARNING{color:#f3b04a}.log .ERROR .lv,.log .ERROR,.log .CRITICAL{color:#ff7b7b}
+.pager{margin-top:14px}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px}
+.kv dt{color:var(--muted)}.kv dd{margin:0;word-break:break-word}
+
+/* toasts */
+#toasts{position:fixed;right:20px;bottom:20px;display:flex;flex-direction:column;gap:10px;z-index:60;width:min(400px,calc(100vw - 40px))}
+.toast{display:flex;gap:11px;align-items:flex-start;padding:12px 14px;border-radius:12px;background:var(--surface);color:var(--text);
+border:1px solid var(--line2);box-shadow:0 10px 30px rgba(0,0,0,.18);animation:tin .25s ease-out;transition:opacity .25s,transform .25s}
+.toast.out{opacity:0;transform:translateY(8px)}
+@keyframes tin{from{opacity:0;transform:translateY(10px)}}
+.toast .ic{margin-top:1px}
+.toast.ok .ic{color:var(--ok)}.toast.bad .ic{color:var(--bad)}.toast.info .ic{color:var(--info)}
+.toast .body{flex:1;min-width:0;word-break:break-word}
+.toast .acts{display:flex;gap:12px;margin-top:6px;font-weight:550}
+.toast .x{background:none;border:0;height:auto;padding:0 2px;color:var(--dim);font-size:18px;line-height:1}
+.toast .x:hover{color:var(--text);background:none}
+
+@media (max-width:860px){
+.app{grid-template-columns:1fr}
+.side{position:sticky;height:auto;flex-direction:row;align-items:center;flex-wrap:wrap;padding:10px 14px;z-index:20;border-right:0;border-bottom:1px solid var(--line)}
+.brand{padding:0 6px 0 0}.brand span:last-child{display:none}
+.nav{flex-direction:row;overflow-x:auto}.nav a{padding:6px 9px}.nav a span.l{display:none}
+.side-foot{margin:0 0 0 auto;flex-direction:row;align-items:center}
+.status{padding:6px 10px}.status .s,.build{display:none}
+main{padding:22px 16px 50px}
+.rv-body,.rv-actions{padding-left:20px}
+.rv-ic{display:none}
+}
+"""
+
+JS = r"""
+const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
+const IC={ok:'<path d="M20 6 9 17l-5-5"/>',bad:'<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>',
+ info:'<circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 12h1v4h1"/>'};
+const svg=p=>`<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function rel(ts){const d=Date.now()/1000-ts,a=Math.abs(d);
+ if(a<45)return d<0?'in a moment':'just now';
+ const s=a<3600?Math.round(a/60)+' min':a<86400?Math.round(a/3600)+' h':Math.round(a/86400)+' d';
+ return d<0?'in '+s:s+' ago';}
+function stamps(){for(const t of $$('time[data-ts]')){const ts=+t.dataset.ts,d=new Date(ts*1000);
+ t.title=d.toLocaleString();t.textContent=Math.abs(Date.now()/1000-ts)<172800?rel(ts):d.toLocaleString([],{dateStyle:'medium',timeStyle:'short'});}}
+stamps();setInterval(stamps,30000);
+
+function toast(kind,text,acts=[],ms){const el=document.createElement('div');el.className='toast '+kind;
+ el.innerHTML=svg(IC[kind]||IC.info)+`<div class="body"><div>${esc(text)}</div>${acts.length?'<div class="acts"></div>':''}</div><button class="x" aria-label="Dismiss">×</button>`;
+ for(const a of acts){const l=document.createElement('a');l.textContent=a.label;l.href=a.href||'#';
+  if(a.fn)l.onclick=ev=>{ev.preventDefault();a.fn();};$('.acts',el).append(l);}
+ const close=()=>{el.classList.add('out');setTimeout(()=>el.remove(),260);};
+ $('.x',el).onclick=close;$('#toasts').append(el);
+ if(ms!==0)setTimeout(close,ms||(kind==='bad'?12000:6000));return el;}
+for(const f of $$('[data-flash]')){toast(f.dataset.flash,f.textContent);f.remove();}
+if(location.search.match(/[?&](msg|err)=/)){const u=new URL(location);u.searchParams.delete('msg');u.searchParams.delete('err');history.replaceState(null,'',u);}
+
+let busy=0;function progress(on){busy+=on?1:-1;$('#progress').classList.toggle('on',busy>0);}
+function setCount(n){for(const c of $$('[data-attention-count]')){c.textContent=n;c.dataset.n=n;}}
+
+// --- buttons that work in place
+document.addEventListener('submit',async ev=>{
+ const f=ev.target;if(!f.matches('form[data-async]'))return;
+ ev.preventDefault();
+ const btn=ev.submitter||$('button',f);
+ if(f.dataset.confirm&&!btn.classList.contains('armed')){
+  btn.classList.add('armed');btn.dataset.label=btn.innerHTML;btn.innerHTML=esc(f.dataset.confirm);
+  clearTimeout(btn._t);btn._t=setTimeout(()=>{btn.classList.remove('armed');btn.innerHTML=btn.dataset.label;},4000);return;}
+ clearTimeout(btn._t);
+ const scope=f.closest('[data-item]')||f;
+ const btns=$$('button',scope);btns.forEach(b=>b.disabled=true);scope.classList.add('busy');
+ const label=btn.dataset.label||btn.innerHTML;btn.innerHTML=`<span class="spin"></span>${esc(f.dataset.busy||'Working…')}`;
+ progress(true);
+ if(f.dataset.kind==='run'){runBase=state.last?state.last.id:0;setStatus({...state,starting:true});}
+ const body=new URLSearchParams(new FormData(f));if(btn.name)body.set(btn.name,btn.value);
+ let r;
+ try{const res=await fetch(f.getAttribute('action'),{method:'POST',body,headers:{'Accept':'application/json'}});
+  r=(res.headers.get('Content-Type')||'').includes('json')?await res.json()
+   :{err:res.status===401?'Your login expired: reload the page.':`The dashboard answered ${res.status}: ${(await res.text()).slice(0,200)}`};}
+ catch(e){r={err:'Could not reach the dashboard: '+e.message};}
+ progress(false);
+ btn.classList.remove('armed');
+ if(r.err){toast('bad',r.err);btn.innerHTML=label;btns.forEach(b=>b.disabled=false);scope.classList.remove('busy');
+  if(f.dataset.kind==='run'){runBase=null;setStatus({...state,starting:false});}return;}
+ if(scope.matches('[data-item]')){toast('ok',r.msg);removeItem(scope);}
+ else if(f.dataset.kind==='run'){toast('info',r.msg);btn.innerHTML=label;btns.forEach(b=>b.disabled=false);scope.classList.remove('busy');
+  fast=40;clearTimeout(timer);timer=setTimeout(poll,1500);}
+ else if(f.dataset.reload!==undefined){toast('ok',r.msg);setTimeout(()=>location.reload(),900);}
+ else{toast('ok',r.msg);btn.innerHTML=label;btns.forEach(b=>b.disabled=false);}
+});
+
+function removeItem(el){el.style.maxHeight=el.scrollHeight+'px';requestAnimationFrame(()=>{el.classList.add('gone');});
+ setTimeout(()=>{el.remove();const left=$$('[data-item]').length;setCount(state.attention=Math.max(0,state.attention-1));
+  if(!left&&$('#attention'))$('#attention').innerHTML='<div class="empty small">'+svg(IC.ok)+'<div><b>All clear.</b> Nothing needs you.</div></div>';},380);}
+
+// --- live uploader status
+let state=JSON.parse($('#status-data').textContent),timer,fast=0,runBase=null;
+function setStatus(s){state=s;const el=$('#status');let st,t,sub;
+ if(s.running){st='running';t='Working now';sub=s.started?'started '+rel(s.started):'in progress';}
+ else if(s.starting){st='starting';t='Starting…';sub='waiting for the run to begin';}
+ else if(s.timer&&s.timer!=='active'){st='off';t='Timer off';sub='runs only when started by hand';}
+ else{st='idle';t='Idle';sub=s.next?'next check '+rel(s.next):(s.systemd?'no run scheduled':'timer status unavailable');}
+ el.dataset.state=st;$('.t',el).textContent=t;$('.s',el).textContent=sub;setCount(s.attention);}
+async function poll(){let n;try{n=await (await fetch('/api/status',{headers:{'Accept':'application/json'}})).json();}catch(e){}
+ if(n){
+  if(!state.running&&n.running&&!state.starting)toast('info','A run has started.');
+  if(n.last&&n.last.finished&&!n.running&&(state.running||(runBase!==null&&n.last.id>runBase))){
+   const st=n.last.stats||{},parts=[];
+   if(st.uploaded)parts.push(st.uploaded+' uploaded');if(st.rendered)parts.push(st.rendered+' rendered');
+   if(st.new)parts.push(st.new+' new');if(st.held)parts.push(st.held+' held');
+   if(n.last.errors)parts.push(n.last.errors+' error'+(n.last.errors>1?'s':''));
+   toast(n.last.errors?'bad':'ok','Run finished: '+(parts.join(' · ')||'nothing new'),
+    [{label:'View run',href:'/runs/'+n.last.id},{label:'Reload page',fn:()=>location.reload()}],0);
+   runBase=null;fast=0;}
+  let starting=runBase!==null&&!n.running;
+  if(starting&&fast<=1){toast('bad','The run did not start. Check journalctl -u service-upload.');runBase=null;starting=false;}
+  setStatus({...n,starting});}
+ fast=Math.max(0,fast-1);
+ timer=setTimeout(poll,(state.running||state.starting||fast)?2500:20000);}
+setStatus(state);timer=setTimeout(poll,20000);
+"""
+
+
+def flash(q: dict[str, str]) -> str:
+    out = ""
+    if q.get("msg"):
+        out += f"<div hidden data-flash=ok>{e(q['msg'])}</div>"
+    if q.get("err"):
+        out += f"<div hidden data-flash=bad>{e(q['err'])}</div>"
+    return out
+
+
+def empty(text: str, ok: bool = True, small: bool = False) -> str:
+    ic = icon("check") if ok else ""
+    return f'<div class="empty{" small" if small else ""}">{ic}<div>{text}</div></div>'
+
+
+def head(title: str, sub: str = "", right: str = "") -> str:
+    subp = f"<p class=sub>{sub}</p>" if sub else ""
+    return f"<div class=head><div><h1>{title}</h1>{subp}</div><div class=toolbar>{right}</div></div>"
+
+
+def stat(k: str, v, s: str = "", href: str | None = None, ic: str = "", cls: str = "", small: bool = False) -> str:
+    tag, attr = ("a", f' href="{e(href)}"') if href else ("div", "")
+    vcls = "v sm" if small else "v"
+    return (
+        f'<{tag} class="stat {cls}"{attr}>{icon(ic) if ic else ""}<div class=k>{k}</div>'
+        f"<div class='{vcls}'>{v}</div><div class=s>{s}</div></{tag}>"
+    )
+
+
+# ---------------------------------------------------------------- the app
+class App:
+    def __init__(self, cfg: Config, password: str | None = None):
+        self.cfg = cfg
+        self.password = password
+
+    @contextmanager
+    def history(self) -> Iterator[History]:
+        h = History.for_config(self.cfg)
+        try:
+            yield h
+        finally:
+            h.close()
+
+    def store(self) -> StateStore:
+        return StateStore(self.cfg.paths.state_file)
+
+    # --------------------------------------------------------------- status
+    def status(self, units: dict | None = None, rows: list[dict] | None = None) -> dict:
+        """What the sidebar shows; also served as /api/status for the page to poll."""
+        units = systemd_state() if units is None else units
+        svc, tmr = units.get(SERVICE, {}), units.get(TIMER, {})
+        with self.history() as h:
+            last = h.last_run()
+        if units:
+            running = svc.get("ActiveState") in ("activating", "active", "reloading")
+        else:  # no systemd (development): an unfinished, recent run counts as running
+            running = bool(last and not last["finished"] and time.time() - last["started"] < 6 * 3600)
+        rows = recordings(self.cfg, self.store()) if rows is None else rows
+        return {
+            "running": running,
+            "started": last["started"] if running and last and not last["finished"] else None,
+            "next": unix_ts(tmr.get("NextElapseUSecRealtime")),
+            "timer": tmr.get("ActiveState"),
+            "systemd": bool(units),
+            "attention": sum(1 for r in rows if r["attention"]),
+            "last": None
+            if not last
+            else {
+                "id": last["id"],
+                "started": last["started"],
+                "finished": last["finished"],
+                "stats": last["stats"],
+                "errors": len(last["errors"]),
+            },
+        }
+
+    def page(self, title: str, body: str, active: str = "", status: dict | None = None) -> str:
+        status = status or self.status()
+        tabs = [
+            ("/", "Overview", "overview"),
+            ("/recordings", "Recordings", "video"),
+            ("/runs", "Runs", "runs"),
+            ("/logs", "Logs", "logs"),
+            ("/system", "System", "system"),
+        ]
+        nav = "".join(
+            f'<a href="{h}" class="{"on" if h == active else ""}">{icon(i)}<span class=l>{t}</span>'
+            + (
+                f'<span class=count data-attention-count data-n="{status["attention"]}">{status["attention"]}</span>'
+                if i == "video"
+                else ""
+            )
+            + "</a>"
+            for h, t, i in tabs
+        )
+        data = json.dumps(status).replace("</", "<\\/")
+        return (
+            "<!DOCTYPE html><html lang=en><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            '<link rel=icon type="image/svg+xml" href="/favicon.svg">'
+            f"<title>{e(title)} · MPC Service Uploader</title><style>{CSS}</style></head><body>"
+            "<div class=progress id=progress></div><div class=app>"
+            f'<aside class=side><a class=brand href="/"><span class=logo>{icon("upload")}</span>'
+            f"<span>Service Uploader</span></a><nav class=nav>{nav}</nav>"
+            "<div class=side-foot>"
+            "<div class=status id=status data-state=idle><span class=dot></span>"
+            "<div><div class=t>Idle</div><div class=s></div></div></div>"
+            '<form method=post action="/run-now" data-async data-kind=run data-busy="Starting…">'
+            f'<button class="primary block" title="Check the folder and process recordings now">'
+            f"{icon('play')}Run now</button></form>"
+            f"<div class=build>service-upload {e(__version__)}</div></div></aside>"
+            f"<div class=main><main>{body}</main></div></div>"
+            "<div id=toasts></div>"
+            f"<script type=application/json id=status-data>{data}</script>"
+            f"<script>{JS}</script></body></html>"
+        )
+
+    # ---------------------------------------------------------------- pages
+    def overview(self, q: dict) -> str:
+        rows = recordings(self.cfg, self.store())
+        status = self.status(rows=rows)
+        with self.history() as h:
+            last = h.last_run()
+            errors = h.recent_errors(days=7)
+            recent = h.recent_events(limit=25)
+
+        attention = [r for r in rows if r["attention"]]
+        active = [r for r in rows if r["active"] and not r["attention"]]
+        done = sorted(
+            (r for r in rows if r["stage"] == "done"),
+            key=lambda r: r["rec"].get("uploaded_at") or iso_ts(r["rec"].get("updated")) or 0,
+            reverse=True,
+        )
+
+        cards = [
+            stat(
+                "Needs attention",
+                f"<span data-attention-count data-n={len(attention)}>{len(attention)}</span>",
+                "held or failing recordings" if attention else "all clear",
+                "/recordings?show=attention",
+                "alert" if attention else "check",
+                "warn" if attention else "ok",
+            ),
+            stat(
+                "In the queue",
+                len(active),
+                " · ".join(f"{n} {k}" for k, n in _count(active).items()) or "nothing waiting",
+                "/recordings",
+                "pending",
+            ),
+        ]
+        if done:
+            d = done[0]["rec"]
+            cards.append(
+                stat(
+                    "Last upload",
+                    when(d.get("uploaded_at") or iso_ts(d.get("updated"))),
+                    e(d.get("title") or done[0]["name"]),
+                    rec_url(done[0]["name"]),
+                    "upload",
+                    small=True,
+                )
+            )
+        else:
+            cards.append(stat("Last upload", "none yet", "nothing uploaded so far", ic="upload", small=True))
+        nxt = next_service(self.cfg)
+        cards.append(
+            stat(
+                "Next service", f"{nxt:%a %b} {nxt.day}", f"{nxt:%H:%M} · recording expected", ic="calendar", small=True
+            )
+        )
+        trims = [r["rec"].get("trim_source") for r in done if r["rec"].get("trim_source") not in (None, "none")][:8]
+        if trims:
+            audio = sum(1 for t in trims if t == "audio")
+            dots = "".join(f"<i class={TRIM_CLASS.get(t, 'muted')} title='{e(t)}'></i>" for t in reversed(trims))
+            cards.append(
+                stat(
+                    "Audio detection",
+                    f"{audio}/{len(trims)}",
+                    f"recent trims found by audio<div class=dots>{dots}</div>",
+                    "/recordings?show=done",
+                    "wave",
+                    "warn" if trims[0] == "clock" else "",
+                )
+            )
+        if last:
+            st = last["stats"]
+            res = (
+                "still running, or it died"
+                if not last["finished"]
+                else " · ".join(f"{v} {k}" for k, v in st.items() if v) or "nothing new"
+            )
+            if last["errors"]:
+                res += f" · {len(last['errors'])} errors"
+            cards.append(
+                stat(
+                    "Last check",
+                    when(last["started"]),
+                    e(res),
+                    f"/runs/{last['id']}",
+                    "runs",
+                    "bad" if last["errors"] else "",
+                    small=True,
+                )
+            )
+        else:
+            cards.append(stat("Last check", "never", "no runs recorded yet", ic="runs", small=True))
+
+        body = [
+            flash(q),
+            head("Overview", "What the uploader is doing, and anything that needs you."),
+            "<div class=stats>",
+            *cards,
+            "</div>",
+        ]
+        body.append(f"<h2>Needs attention · {len(attention)}</h2><div id=attention>")
+        body.append(
+            "".join(self.attention_card(r) for r in attention)
+            if attention
+            else empty("<b>All clear.</b> Nothing needs you.", small=True)
+        )
+        body.append("</div>")
+        if active:
+            body.append("<h2>In the queue</h2>" + self.recordings_table(active))
+        body.append("<h2>Errors · last 7 days</h2>")
+        if errors:
+            body.append(
+                "<div class=panel><table><thead><tr><th>When</th><th>Error</th></tr></thead><tbody>"
+                + "".join(
+                    f'<tr><td class=when><a href="/runs/{x["run_id"]}">{when(x["ts"])}</a></td><td>{e(x["msg"])}</td></tr>'
+                    for x in errors[:30]
+                )
+                + "</tbody></table></div>"
+            )
+        else:
+            body.append(empty("No errors this week.", small=True))
+        body.append("<h2>Recent activity</h2>")
+        body.append(self.events_table(recent, show_name=True) if recent else empty("Nothing has happened yet.", False))
+        return self.page("Overview", "".join(body), "/", status)
+
+    def attention_card(self, r: dict, compact: bool = False) -> str:
+        rec, name = r["rec"], r["name"]
+        held = r["stage"] == "held"
+        label, cls = STAGE_STYLE[r["display"]]
+        meta = [badge(label, cls)]
+        if r.get("recorded"):
+            meta.append(f"<span>recorded {when(r['recorded'])}</span>")
+        if r.get("size"):
+            meta.append(f"<span>{size(r['size'])}</span>")
+        det = rec.get("detection")
+        if det:
+            meta.append(f"<span class=chip>{icon('wave')}{e(_det_summary(det))}</span>")
+        actions = (
+            self.release_form(name, r)
+            if held
+            else (
+                f"<span class=lbl>Retried automatically on the next run. After {self.cfg.watch.max_attempts} failures it "
+                "is held here.</span>"
+            )
+        )
+        return (
+            f"<article class=rv{' data-item' if held else ''}>"
+            f"<div class=rv-head><div class='rv-ic {'warn' if held else 'bad'}'>{icon('alert')}</div>"
+            f"<div class=rv-title><a class=fname href='{e(rec_url(name))}'>{e(name)}</a>"
+            f"<div class=meta>{''.join(meta)}</div></div></div>"
+            f"<div class=rv-body><p class=problem>{r['note']}</p></div>"
+            f"<div class=rv-actions>{actions}</div></article>"
+        )
+
+    def release_form(self, name: str, r: dict) -> str:
+        plan = plan_recording(name, self.cfg.schedule)
+        guess = fmt_seconds(plan.clock_cut) if plan and plan.clock_cut else ""
+        hid = f'<input type=hidden name=name value="{e(name)}">'
+        return (
+            f'<form method=post action="/release" data-async data-busy="Releasing…">{hid}'
+            f"<span class=lbl>Watch the start, then release with a cut point:</span> "
+            f'<span class=group><input name=trim placeholder="mm:ss" value="{e(guess)}" '
+            f'title="Seconds or minutes:seconds to cut from the start" inputmode=numeric>'
+            f"<button class=primary name=mode value=trim>{icon('check')}Release</button></span></form>"
+            f'<form method=post action="/release" data-async data-busy="Releasing…" '
+            f'data-confirm="Click again: keep the whole recording">{hid}'
+            f"<button class=ghost name=mode value=none>Release with no trim</button></form>"
+        )
+
+    def recordings_table(self, rows: list[dict]) -> str:
+        out = []
+        for r in rows:
+            rec = r["rec"]
+            label, cls = STAGE_STYLE[r["display"]]
+            name = (
+                f"<span class=path>{e(r['name'])}</span>"
+                if r["stage"] == "ignored"
+                else f"<a class=fname href='{e(rec_url(r['name']))}'>{e(r['name'])}</a>"
+            )
+            out.append(
+                f"<tr class='{'ignored' if r['stage'] == 'ignored' else ''}'>"
+                f"<td class=when>{when(r['recorded'])}</td>"
+                f"<td>{badge(label, cls)}</td>"
+                f"<td>{name}<div class=note>{r['note']}</div></td>"
+                f"<td class=nowrap>{trim_cell(rec)}</td>"
+                f"<td class=nowrap>{video_cell(rec)}</td>"
+                f"<td class='num muted nowrap'>{size(r['size'])}</td></tr>"
+            )
+        return (
+            "<div class='panel scroll'><table><thead><tr><th>Recorded</th><th>Stage</th><th>Recording</th>"
+            "<th>Trim</th><th>YouTube</th><th class=num>Size</th></tr></thead><tbody>"
+            + "".join(out)
+            + "</tbody></table></div>"
+        )
+
+    def recordings_page(self, q: dict) -> str:
+        rows = recordings(self.cfg, self.store())
+        show = q.get("show", "queue")
+        views = {
+            "queue": ("Queue", lambda r: r["stage"] != "done"),
+            "attention": ("Needs attention", lambda r: r["attention"]),
+            "done": ("Uploaded", lambda r: r["stage"] == "done"),
+            "all": ("All", lambda r: True),
+        }
+        if show not in views:
+            show = "queue"
+        picked = [r for r in rows if views[show][1](r)]
+        seg = (
+            "<div class=seg>"
+            + "".join(
+                f'<a href="/recordings?show={k}" class="{"on" if k == show else ""}">{t}'
+                f"<span class=n>{sum(1 for r in rows if f(r))}</span></a>"
+                for k, (t, f) in views.items()
+            )
+            + "</div>"
+        )
+        blank = {
+            "queue": "Nothing waiting. New recordings appear here as soon as they land in the watch folder.",
+            "attention": "<b>All clear.</b> Nothing held or failing.",
+            "done": "Nothing uploaded yet.",
+            "all": "No recordings yet.",
+        }[show]
+        body = head(
+            "Recordings",
+            f"Work to do and work done. Watching <span class=path>{e(self.cfg.paths.watch_dir.as_posix())}</span>.",
+            seg,
+        ) + (self.recordings_table(picked) if picked else empty(blank, show == "attention"))
+        return self.page("Recordings", body, "/recordings")
+
+    def recording_page(self, name: str, q: dict) -> str | None:
+        rows = {r["name"]: r for r in recordings(self.cfg, self.store())}
+        with self.history() as h:
+            events = h.events_for(name)
+        r = rows.get(name)
+        if r is None and not events:
+            return None
+        r = r or {
+            "name": name,
+            "rec": {},
+            "stage": "done",
+            "display": "done",
+            "note": "",
+            "recorded": None,
+            "size": None,
+            "attention": False,
+        }
+        rec = r["rec"]
+        label, cls = STAGE_STYLE[r["display"]]
+
+        def fact(k, v, n=""):
+            note = f"<div class=n>{n}</div>" if n else ""
+            return f"<div class=fact><div class=k>{k}</div><div class=v>{v}</div>{note}</div>"
+
+        facts = [fact("Stage", badge(label, cls), r["note"])]
+        facts.append(fact("Recorded", when(r["recorded"]), f"{size(r['size'])}" if r.get("size") else ""))
+        if "trim_seconds" in rec:
+            facts.append(fact("Trim", trim_cell(rec), e(rec.get("trim_reason") or "")))
+        det = rec.get("detection")
+        if det:
+            facts.append(fact("Audio detection", e(_det_summary(det)), e(det.get("reason") or "")))
+        if rec.get("rendered_at"):
+            took = f"took {fmt_seconds(rec['render_seconds'])}" if rec.get("render_seconds") else ""
+            facts.append(fact("Rendered", when(rec["rendered_at"]), took))
+        if rec.get("video_id"):
+            link = (
+                f'<a href="{e(studio_url(rec["video_id"]))}" target=_blank rel=noopener>{icon("external")}'
+                "Open in YouTube Studio</a>"
+            )
+            facts.append(fact("Uploaded", when(rec.get("uploaded_at")), f"{e(rec.get('title'))}<br>{link}"))
+        if rec.get("last_error") and r["stage"] != "done":
+            facts.append(fact("Last error", f"attempt {e(rec.get('attempts', 1))}", e(rec["last_error"])))
+
+        where = self.cfg.paths.done_dir if r["stage"] == "done" else self.cfg.paths.watch_dir
+        body = [
+            flash(q),
+            head(
+                e(name),
+                f"in <span class=path>{e(where.as_posix())}/</span>",
+                '<a href="/recordings">← All recordings</a>',
+            ),
+        ]
+        if r["stage"] == "held":
+            body.append(
+                f"<div class='alert warn'>{icon('alert')}<div><b>Held for review.</b> {r['note']}</div></div>"
+                f"<div class=rv><div class=rv-actions style='padding-left:20px'>"
+                f"{self.release_form(name, r).replace('data-async', 'data-async data-reload')}</div></div>"
+            )
+        body.append(f"<div class=facts>{''.join(facts)}</div>")
+        body.append(f"<h2>History · {len(events)}</h2>")
+        body.append(self.events_table(events, show_run=True) if events else empty("No history yet.", False, True))
+        cmds = [
+            ("Status of every recording", "service-upload status"),
+            ("Release with a manual trim (seconds)", f'service-upload release "{name}" --trim 838'),
+            ("Service log", "journalctl -u service-upload -e"),
+        ]
+        body.append(
+            "<h2>Shell</h2><div class=panel style='padding:14px 16px 4px'>"
+            + "".join(f"<div class=cmd-label>{e(label)}</div><pre>{e(cmd)}</pre>" for label, cmd in cmds)
+            + "</div>"
+        )
+        return self.page(name, "".join(body), "/recordings")
+
+    def events_table(self, events: list[dict], show_name: bool = False, show_run: bool = False) -> str:
+        rows = []
+        for ev in events:
+            run = ""
+            if show_run or show_name:
+                run = (
+                    f'<div><a href="/runs/{ev["run_id"]}">run {ev["run_id"]}</a></div>'
+                    if ev.get("run_id")
+                    else "<div class=dim>by hand</div>"
+                )
+            name = f"<td><a class=fname href='{e(rec_url(ev['name']))}'>{e(ev['name'])}</a></td>" if show_name else ""
+            vid = (ev.get("data") or {}).get("video_id")
+            extra = (
+                f' · <a href="{e(studio_url(vid))}" target=_blank rel=noopener>Studio</a>'
+                if vid and ev["outcome"] == "uploaded"
+                else ""
+            )
+            rows.append(
+                f"<tr><td class=when>{when(ev['ts'])}{run}</td><td>{badge(ev['outcome'])}</td>"
+                f"{name}<td>{e(ev.get('detail') or '')}{extra}</td></tr>"
+            )
+        th_name = "<th>Recording</th>" if show_name else ""
+        return (
+            f"<div class='panel scroll'><table><thead><tr><th>When</th><th>What</th>{th_name}<th>Detail</th></tr>"
+            "</thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+        )
+
+    def runs_page(self, q: dict) -> str:
+        quiet = q.get("quiet") == "1"
+        before = int(q["before"]) if q.get("before", "").isdigit() else None
+        with self.history() as h:
+            runs = h.runs(limit=50, before=before, include_quiet=quiet)
+
+        def n(v, cls=""):
+            return f'<td class="num {cls}">{v}</td>' if v else '<td class="num zero">–</td>'
+
+        rows = []
+        for r in runs:
+            st = r["stats"]
+            status = (
+                badge("unfinished", "warn")
+                if not r["finished"]
+                else badge("errors", "bad")
+                if r["errors"]
+                else badge("ok", "ok")
+                if not r["quiet"]
+                else badge("quiet", "muted")
+            )
+            rows.append(
+                f'<tr><td class=when><a href="/runs/{r["id"]}">{when(r["started"])}</a></td><td>{status}</td>'
+                f'<td class="num muted">{duration(r["started"], r["finished"])}</td>'
+                + "".join(n(st.get(k, 0)) for k in ("new", "rendered", "uploaded", "held"))
+                + n(len(r["errors"]))
+                + "</tr>"
+            )
+        seg = (
+            f'<div class=seg><a href="/runs" class="{"" if quiet else "on"}">With activity</a>'
+            f'<a href="/runs?quiet=1" class="{"on" if quiet else ""}">All runs</a></div>'
+        )
+        more = ""
+        if len(runs) == 50:
+            more = (
+                f'<div class=pager><a href="/runs?{urlencode({"before": runs[-1]["id"], "quiet": int(quiet)})}">'
+                "Older runs →</a></div>"
+            )
+        table = (
+            (
+                "<div class='panel scroll'><table><thead><tr><th>Started</th><th>Result</th><th class=num>Took</th>"
+                "<th class=num>New</th><th class=num>Rendered</th><th class=num>Uploaded</th><th class=num>Held</th>"
+                "<th class=num>Errors</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+            )
+            if rows
+            else empty(
+                "No runs yet." if quiet else "No runs with activity yet. Quiet checks are under All runs.", False
+            )
+        )
+        body = head("Runs", "Every check of the watch folder. Open one for what it did and its full log.", seg)
+        return self.page("Runs", body + table + more, "/runs")
+
+    def run_page(self, run_id: int) -> str | None:
+        with self.history() as h:
+            r = h.run(run_id)
+            if r is None:
+                return None
+            events, logs = h.events(run_id), h.logs(run_id)
+        st = r["stats"]
+        summary = " · ".join(f"{v} {k}" for k, v in st.items() if v) or "nothing to do"
+        sub = f"{when(r['started'])} on {e(r['host'])} · took {duration(r['started'], r['finished'])} · {e(summary)}"
+        body = [head(f"Run {r['id']}", sub, '<a href="/runs">← All runs</a>')]
+        if not r["finished"]:
+            body.append(
+                f"<div class=alert>{icon('alert')}<div>This run hasn't finished: it's still going (renders take a "
+                "while), or it was killed. Check <code>journalctl -u service-upload</code>.</div></div>"
+            )
+        if r["errors"]:
+            body.append(
+                f"<div class=alert>{icon('alert')}<div><b>{len(r['errors'])} error(s)</b><ul class=errors>"
+                + "".join(f"<li>{e(x)}</li>" for x in r["errors"])
+                + "</ul></div></div>"
+            )
+        body.append(f"<h2>Recordings · {len(events)}</h2>")
+        body.append(
+            self.events_table(events, show_name=True) if events else empty("Nothing changed in this run.", False, True)
+        )
+        body.append(f"<h2>Log · {len(logs)} lines</h2>")
+        body.append(self.log_block(logs) if logs else empty("No log lines.", False, True))
+        return self.page(f"Run {run_id}", "".join(body), "/runs")
+
+    @staticmethod
+    def log_block(lines: list[dict], show_run: bool = False) -> str:
+        def line(x):
+            run = f'<a class=r href="/runs/{x["run_id"]}">#{x["run_id"]}</a>' if show_run else ""
+            ts = time.strftime("%m-%d %H:%M:%S" if show_run else "%H:%M:%S", time.localtime(x["ts"]))
+            return (
+                f'<div class="{e(x["level"])}">{run}<span class=t>{ts}</span> '
+                f"<span class=lv>{e(x['level'])}</span>{e(x['msg'])}</div>"
+            )
+
+        return "<div class=log>" + "".join(line(x) for x in lines) + "</div>"
+
+    def logs_page(self, q: dict) -> str:
+        warn = q.get("level") == "warning"
+        with self.history() as h:
+            lines = h.recent_logs(limit=500, min_level="WARNING" if warn else None)
+        seg = (
+            f'<div class=seg><a href="/logs" class="{"" if warn else "on"}">Everything</a>'
+            f'<a href="/logs?level=warning" class="{"on" if warn else ""}">Warnings &amp; errors</a></div>'
+        )
+        body = head(
+            "Logs",
+            "The last 500 lines from every run, newest at the bottom. Everything else is in "
+            "<code>journalctl -u service-upload</code>.",
+            seg,
+        ) + (self.log_block(lines, show_run=True) if lines else empty("No log lines yet.", not warn))
+        return self.page("Logs", body, "/logs")
+
+    def system_page(self) -> str:
+        cfg, units = self.cfg, systemd_state()
+        checks = health_checks(cfg)
+        failing = [c for c in checks if not c.ok]
+        body = [head("System", "Is everything in place for Sunday?")]
+        if failing:
+            body.append(
+                f"<div class=alert>{icon('alert')}<div><b>{len(failing)} check(s) failing:</b> "
+                + ", ".join(e(c.label) for c in failing)
+                + "</div></div>"
+            )
+
+        # --- services
+        svc, tmr = units.get(SERVICE, {}), units.get(TIMER, {})
+        cards = []
+        if units:
+            cards.append(
+                stat(
+                    "Timer",
+                    e(tmr.get("ActiveState", "?")),
+                    "next check " + when(unix_ts(tmr.get("NextElapseUSecRealtime"))),
+                    ic="pending",
+                    cls="" if tmr.get("ActiveState") == "active" else "warn",
+                    small=True,
+                )
+            )
+            result = svc.get("Result", "")
+            cards.append(
+                stat(
+                    "Uploader service",
+                    e(svc.get("ActiveState", "?")),
+                    f"last result: {e(result or '–')}",
+                    ic="runs",
+                    cls="bad" if result not in ("", "success") else "",
+                    small=True,
+                )
+            )
+        else:
+            cards.append(stat("Timer", "unknown", "systemd isn't available here", ic="pending", small=True))
+
+        # --- storage
+        try:
+            du = shutil.disk_usage(cfg.paths.watch_dir)
+            pct = du.used / du.total * 100
+            bar_cls = "bad" if pct > 90 else "warn" if pct > 75 else ""
+            cards.append(
+                stat(
+                    "Video storage",
+                    f"{size(du.free)} free",
+                    f"{size(du.used)} of {size(du.total)} used"
+                    f"<div class='bar {bar_cls}'><span style='width:{pct:.0f}%'></span></div>",
+                    ic="system",
+                    cls=bar_cls,
+                    small=True,
+                )
+            )
+        except OSError:
+            cards.append(stat("Video storage", "unavailable", e(str(cfg.paths.watch_dir)), ic="system", small=True))
+
+        # --- credentials
+        tok = cfg.youtube.token
+        if tok.is_file():
+            cards.append(
+                stat(
+                    "YouTube sign-in",
+                    "token present",
+                    "last written " + when(tok.stat().st_mtime),
+                    ic="check",
+                    cls="ok",
+                    small=True,
+                )
+            )
+        else:
+            cards.append(
+                stat("YouTube sign-in", "no token", "run service-upload-authorize", ic="alert", cls="bad", small=True)
+            )
+        body.append("<div class=stats>" + "".join(cards) + "</div>")
+
+        # --- checks
+        body.append(
+            "<h2>Checks</h2><div class='panel scroll'><table><thead><tr><th>Group</th><th>Check</th>"
+            "<th>Result</th><th>Detail</th></tr></thead><tbody>"
+        )
+        body.append(
+            "".join(
+                f"<tr><td class=muted>{e(c.group)}</td><td>{e(c.label)}</td>"
+                f"<td>{badge('ok', 'ok') if c.ok else badge('failing', 'bad')}</td>"
+                f"<td class=path>{e(c.detail)}</td></tr>"
+                for c in checks
+            )
+            + "</tbody></table></div>"
+        )
+
+        # --- folders
+        folders = [
+            ("Incoming", cfg.paths.watch_dir),
+            ("Scratch renders", cfg.paths.work_dir),
+            ("Done (originals)", cfg.paths.done_dir),
+        ]
+        body.append(
+            "<h2>Folders</h2><div class='panel scroll'><table><thead><tr><th>Folder</th><th>Path</th>"
+            "<th class=num>Files</th><th class=num>Size</th></tr></thead><tbody>"
+        )
+        for label, path in folders:
+            n, total = folder_usage(path)
+            body.append(
+                f"<tr><td>{e(label)}</td><td class=path>{e(path.as_posix())}</td>"
+                f"<td class=num>{n}</td><td class='num muted'>{size(total)}</td></tr>"
+            )
+        body.append("</tbody></table></div>")
+
+        # --- settings
+        s, w, rd = cfg.schedule, cfg.watch, cfg.render
+        day = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][s.service_weekday]
+        settings = [
+            ("Service", f"{day} {s.service_time:%H:%M}"),
+            ("Clock fallback cut", f"{s.pre_cut_seconds:.0f}s before the service time"),
+            (
+                "Audio search window",
+                f"{s.search_before_minutes:.0f} min before to {s.search_after_minutes:.0f} min after",
+            ),
+            ("Held when audio and clock differ by", f"more than {s.max_disagreement_minutes:.0f} min"),
+            ("Held when recording starts", f"more than {s.max_early_minutes:.0f} min early"),
+            ("Pad before detected start", f"{s.audio_pad_seconds:g}s"),
+            ("File must be stable for", f"{w.min_age_minutes:g} min, same size on two checks"),
+            ("Held after", f"{w.max_attempts} failures"),
+            ("Colour preset", rd.eq),
+            ("Loudness", rd.loudnorm),
+            ("Output", f"{rd.width}×{rd.height} @ {rd.fps} fps, x264 crf {rd.crf}"),
+            ("YouTube title", cfg.youtube.title_template),
+            ("Privacy", "unlisted (YouTube keeps it private until the API audit passes)"),
+            ("History kept", f"{cfg.dashboard.history_days} days (quiet checks: a week)"),
+        ]
+        body.append(
+            "<h2>Settings</h2><div class=panel style='padding:16px 18px'><dl class=kv>"
+            + "".join(f"<dt>{e(k)}</dt><dd>{e(v)}</dd>" for k, v in settings)
+            + "</dl></div>"
+        )
+        return self.page("System", "".join(body), "/system")
+
+    # -------------------------------------------------------------- actions
+    def release_action(self, form: dict[str, str]) -> tuple[str, str]:
+        """Returns (msg, err)."""
+        name = form.get("name", "")
+        try:
+            trim = 0.0 if form.get("mode") == "none" else parse_trim(form.get("trim", ""))
+            release(self.cfg, name, trim, via="dashboard")
+        except (KeyError, ValueError, FileNotFoundError, RuntimeError) as ex:
+            msg = str(ex).strip("'\"")
+            if "in progress" in msg:
+                msg += ": try again when it finishes"
+            return "", msg
+        what = f"cut at {fmt_seconds(trim)}" if trim else "with no trim"
+        return f"Released {name} {what}. It renders on the next run.", ""
+
+    def run_now(self) -> tuple[str, str]:
+        try:
+            r = subprocess.run(
+                ["systemctl", "start", "--no-block", "--no-ask-password", SERVICE],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as ex:
+            return "", f"Could not start the uploader: {ex}"
+        if r.returncode:
+            return "", (
+                "Could not start the uploader: "
+                + (r.stderr.strip() or f"exit {r.returncode}")
+                + " (see the polkit rule in deploy/50-service-upload.rules)"
+            )
+        return "Run requested. You'll get a note here when it finishes.", ""
+
+
+def _count(rows: list[dict]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for r in rows:
+        label = STAGE_STYLE[r["display"]][0]
+        out[label] = out.get(label, 0) + 1
+    return out
+
+
+def _det_summary(det: dict) -> str:
+    if det.get("found"):
+        return f"pre-roll ends {fmt_seconds(det.get('end_seconds'))}, contrast {det.get('contrast', 0):.2f}"
+    return "no confident match"
+
+
+# ------------------------------------------------------------------- HTTP
+class Handler(BaseHTTPRequestHandler):
+    server_version = "service-upload"
+    app: App  # bound per server by serve()
+
+    def log_message(self, fmt, *args):  # keep the journal quiet: requests are logged at debug
+        log.debug("%s " + fmt, self.address_string(), *args)
+
+    def _send(
+        self,
+        status: int,
+        body: str | bytes,
+        ctype: str = "text/html; charset=utf-8",
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        headers = headers or {}
+        if "Cache-Control" not in headers:
+            self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+            "img-src 'self' data:; frame-ancestors 'none'; form-action 'self'",
+        )
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _json(self, obj: dict, status: int = 200) -> None:
+        self._send(status, json.dumps(obj), "application/json")
+
+    def _redirect(self, to: str) -> None:
+        self._send(HTTPStatus.SEE_OTHER, "", headers={"Location": to})
+
+    def _authorized(self) -> bool:
+        pw = self.app.password
+        if not pw:
+            return True
+        h = self.headers.get("Authorization", "")
+        if not h.startswith("Basic "):
+            return False
+        try:
+            _, _, given = base64.b64decode(h[6:]).decode().partition(":")
+        except ValueError:
+            return False
+        return hmac.compare_digest(given.encode(), pw.encode())
+
+    def _same_origin(self) -> bool:
+        """POSTs only from our own pages (stops other sites submitting forms with your login)."""
+        site = self.headers.get("Sec-Fetch-Site")
+        if site and site not in ("same-origin", "none"):
+            return False
+        origin = self.headers.get("Origin") or self.headers.get("Referer")
+        if not origin:
+            return site == "same-origin"
+        return urlsplit(origin).netloc == self.headers.get("Host")
+
+    def _query(self) -> tuple[str, dict[str, str]]:
+        u = urlsplit(self.path)
+        return u.path, {k: v[-1] for k, v in parse_qs(u.query).items()}
+
+    def _wants_json(self) -> bool:
+        return "application/json" in self.headers.get("Accept", "")
+
+    def _guard(self) -> bool:
+        if self._authorized():
+            return True
+        self._send(
+            HTTPStatus.UNAUTHORIZED,
+            "Login required",
+            "text/plain",
+            {"WWW-Authenticate": 'Basic realm="service-upload"'},
+        )
+        return False
+
+    def _not_found(self, what: str = "Not found") -> None:
+        body = head(e(what), '<a href="/">← Back to the overview</a>')
+        try:
+            self._send(404, self.app.page(what, body))
+        except Exception:
+            self._send(404, what, "text/plain")
+
+    def do_GET(self) -> None:
+        if not self._guard():
+            return
+        path, q = self._query()
+        app = self.app
+        try:
+            if path == "/":
+                return self._send(200, app.overview(q))
+            if path == "/recordings":
+                return self._send(200, app.recordings_page(q))
+            if path == "/recording":
+                out = app.recording_page(q.get("name", ""), q)
+                return self._send(200, out) if out else self._not_found("No such recording")
+            if path == "/runs":
+                return self._send(200, app.runs_page(q))
+            if path.startswith("/runs/") and path[6:].isdigit():
+                out = app.run_page(int(path[6:]))
+                return self._send(200, out) if out else self._not_found("No such run")
+            if path == "/logs":
+                return self._send(200, app.logs_page(q))
+            if path == "/system":
+                return self._send(200, app.system_page())
+            if path == "/api/status":
+                return self._json(app.status())
+            if path in ("/favicon.svg", "/favicon.ico"):
+                return self._send(200, FAVICON, "image/svg+xml", {"Cache-Control": "max-age=86400"})
+            self._not_found()
+        except Exception:
+            log.exception("error serving %s", self.path)
+            self._send(500, "Something went wrong; see journalctl -u service-upload-web.", "text/plain")
+
+    def do_POST(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_BODY:
+            self.close_connection = True
+            return self._send(413, "Too large", "text/plain")
+        # Read the body before any refusal: closing with it unread resets the connection.
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        if not self._guard():
+            return
+        if not self._same_origin():
+            return self._send(403, "Cross-site request refused", "text/plain")
+        form = {k: v[-1] for k, v in parse_qs(raw).items()}
+        path, _ = self._query()
+        ref = urlsplit(self.headers.get("Referer", ""))
+        back = ref.path + (f"?{ref.query}" if ref.query else "")
+        if not back.startswith("/") or back.startswith("//"):
+            back = "/"
+        try:
+            if path == "/release":
+                msg, err = self.app.release_action(form)
+            elif path == "/run-now":
+                msg, err = self.app.run_now()
+            else:
+                return self._send(404, "Not found", "text/plain")
+        except Exception as ex:
+            log.exception("error handling %s", self.path)
+            msg, err = "", f"Unexpected error: {ex}"
+        if self._wants_json():
+            return self._json({"ok": not err, "msg": msg, "err": err})
+        params = {k: v for k, v in (("msg", msg), ("err", err)) if v}
+        sep = "&" if "?" in back else "?"
+        self._redirect(back + (sep + urlencode(params, quote_via=quote) if params else ""))
+
+
+def serve(cfg: Config, bind: str, port: int, password: str | None) -> ThreadingHTTPServer:
+    handler = type("AppHandler", (Handler,), {"app": App(cfg, password)})
+    return ThreadingHTTPServer((bind, port), handler)
+
+
+def run_server(cfg: Config, bind: str | None = None, port: int | None = None) -> int:
+    password = os.environ.get("WEB_PASSWORD") or None
+    bind, port = bind or cfg.dashboard.bind, port or cfg.dashboard.port
+    server = serve(cfg, bind, port, password)
+    if not password:
+        log.warning("WEB_PASSWORD is not set: anyone who can reach port %d can release held recordings", port)
+    log.info("Dashboard listening on http://%s:%d/", bind, port)
+    with suppress(KeyboardInterrupt):
+        server.serve_forever()
+    return 0

@@ -95,6 +95,15 @@ class Tools:
 
 
 @dataclass(frozen=True)
+class DashboardSettings:
+    # The web dashboard (service-upload web). Set WEB_PASSWORD in its environment
+    # file to require a login.
+    bind: str = "0.0.0.0"
+    port: int = 8086
+    history_days: int = 365  # runs with activity; quiet runs are kept a week
+
+
+@dataclass(frozen=True)
 class Config:
     paths: Paths
     youtube: YouTubeSettings
@@ -102,6 +111,7 @@ class Config:
     watch: WatchSettings = field(default_factory=WatchSettings)
     render: RenderSettings = field(default_factory=RenderSettings)
     tools: Tools = field(default_factory=Tools)
+    dashboard: DashboardSettings = field(default_factory=DashboardSettings)
 
 
 def default_config_path() -> Path:
@@ -176,6 +186,7 @@ def config_from_dict(raw: dict) -> Config:
         watch=WatchSettings(**_known(_section(raw, "watch"), "watch", WatchSettings)),
         render=RenderSettings(**_known(_section(raw, "render"), "render", RenderSettings)),
         tools=Tools(**_known(_section(raw, "tools"), "tools", Tools)),
+        dashboard=DashboardSettings(**_known(_section(raw, "dashboard"), "dashboard", DashboardSettings)),
     )
 
 

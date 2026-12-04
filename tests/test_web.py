@@ -1,0 +1,284 @@
+"""Dashboard and run history, driven by real pipeline runs with ffmpeg and YouTube stubbed."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime
+from urllib.parse import quote, urlencode
+
+import pytest
+
+from service_upload import web
+from service_upload.history import History
+from service_upload.pipeline import run_once
+from service_upload.state import StateStore
+from tests.test_pipeline import EARLY, MONDAY, SUNDAY, Harness
+
+WAITING = "2026-05-10 10-14-00.mp4"
+
+
+@pytest.fixture
+def populated(tmp_path):
+    """One uploaded, one held, one still waiting, one ignored, with history recorded."""
+    h = Harness(tmp_path)
+    log = logging.getLogger("service_upload")
+    old = log.level
+    log.setLevel(logging.INFO)  # so INFO lines reach the history handler
+    try:
+        h.add(SUNDAY)
+        h.add(EARLY)
+        h.add("notes.txt")
+        for _ in range(2):
+            hist = History.for_config(h.cfg)
+            run_once(h.cfg, h.deps, hist)
+            hist.close()
+        h.add(WAITING)
+        hist = History.for_config(h.cfg)
+        run_once(h.cfg, h.deps, hist)
+        hist.close()
+    finally:
+        log.setLevel(old)
+    return h
+
+
+def history(h):
+    return History.for_config(h.cfg)
+
+
+# --- history recorded by the pipeline ---------------------------------------
+
+
+def test_runs_and_events_recorded(populated):
+    hist = history(populated)
+    try:
+        runs = hist.runs(include_quiet=True)
+        assert len(runs) == 3 and all(r["finished"] for r in runs)
+        first, second = runs[-1], runs[-2]
+        assert first["stats"] == {"new": 2}
+        assert second["stats"] == {"rendered": 1, "uploaded": 1, "done": 1, "held": 1}
+        outcomes = [e["outcome"] for e in hist.events_for(SUNDAY)]
+        assert outcomes == ["done", "uploaded", "rendered", "new"]
+        rendered = next(e for e in hist.events_for(SUNDAY) if e["outcome"] == "rendered")
+        assert rendered["data"]["trim_source"] == "audio"
+        assert rendered["data"]["detection"]["found"] is True
+        assert any("uploading" in line["msg"] for line in hist.logs(second["id"]))
+    finally:
+        hist.close()
+
+
+def test_state_keeps_detection_and_timestamps(populated):
+    rec = StateStore(populated.cfg.paths.state_file).get(SUNDAY)
+    assert rec["detection"]["end_seconds"] == 1100.0
+    assert rec["uploaded_at"] >= rec["rendered_at"]
+    assert rec["last_error"] is None and rec["attempts"] == 0
+
+
+def test_quiet_run_is_marked_quiet(populated):
+    hist = history(populated)
+    try:
+        hist.begin_run(365)
+        hist.end_run({}, [])
+        assert hist.last_run()["quiet"] == 1
+        assert hist.runs()[0]["quiet"] == 0  # default listing hides quiet runs
+    finally:
+        hist.close()
+
+
+def test_error_recorded_in_run(tmp_path):
+    h = Harness(tmp_path)
+    h.render_fails = 1
+    h.add(SUNDAY)
+    for _ in range(2):
+        hist = History.for_config(h.cfg)
+        run_once(h.cfg, h.deps, hist)
+        hist.close()
+    hist = History.for_config(h.cfg)
+    try:
+        last = hist.last_run()
+        assert last["stats"]["error"] == 1
+        assert "ffmpeg exploded" in last["errors"][0]
+        assert hist.recent_errors()[0]["run_id"] == last["id"]
+    finally:
+        hist.close()
+
+
+# --- view model -------------------------------------------------------------
+
+
+def test_recordings_view(populated):
+    rows = {r["name"]: r for r in web.recordings(populated.cfg, StateStore(populated.cfg.paths.state_file))}
+    assert rows[SUNDAY]["stage"] == "done" and not rows[SUNDAY]["attention"]
+    assert rows[EARLY]["stage"] == "held" and rows[EARLY]["attention"]
+    assert rows[WAITING]["stage"] == "seen" and rows[WAITING]["active"]
+    assert rows["notes.txt"]["stage"] == "ignored"
+    order = list(rows)
+    assert order[0] == EARLY  # attention first
+
+
+@pytest.mark.parametrize(("text", "secs"), [("838", 838), ("13:58", 838), ("1:02:05", 3725), ("12.5", 12.5)])
+def test_parse_trim(text, secs):
+    assert web.parse_trim(text) == secs
+
+
+@pytest.mark.parametrize("bad", ["", "abc", "1:2:3:4", "-5", "13:5x"])
+def test_parse_trim_rejects(bad):
+    with pytest.raises(ValueError):
+        web.parse_trim(bad)
+
+
+def test_next_service(populated):
+    cfg = populated.cfg
+    assert web.next_service(cfg, datetime(2026, 5, 3, 9, 0)) == datetime(2026, 5, 3, 10, 30)
+    assert web.next_service(cfg, datetime(2026, 5, 3, 11, 0)) == datetime(2026, 5, 10, 10, 30)
+    assert web.next_service(cfg, datetime(2026, 5, 6, 12, 0)) == datetime(2026, 5, 10, 10, 30)
+
+
+# --- HTTP -------------------------------------------------------------------
+
+
+class Client:
+    def __init__(self, cfg, password=None):
+        self.server = web.serve(cfg, "127.0.0.1", 0, password)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def get(self, path, auth=None):
+        req = urllib.request.Request(self.base + path)
+        if auth:
+            req.add_header("Authorization", "Basic " + base64.b64encode(f"x:{auth}".encode()).decode())
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as ex:
+            return ex.code, ex.read().decode()
+
+    def post(self, path, form, origin=True):
+        req = urllib.request.Request(self.base + path, data=urlencode(form).encode(), method="POST")
+        req.add_header("Accept", "application/json")
+        if origin:
+            req.add_header("Origin", self.base)
+        else:
+            req.add_header("Origin", "https://evil.example")
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as ex:
+            return ex.code, ex.read().decode()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def client(populated):
+    c = Client(populated.cfg)
+    yield c
+    c.close()
+
+
+@pytest.mark.parametrize(
+    ("path", "expect"),
+    [
+        ("/", "Needs attention"),
+        ("/recordings", WAITING),
+        ("/recordings?show=done", "Sunday Service"),
+        ("/recordings?show=attention", EARLY),
+        ("/recordings?show=all", "notes.txt"),
+        ("/recording?" + urlencode({"name": SUNDAY}, quote_via=quote), "Open in YouTube Studio"),
+        ("/runs", "Uploaded"),
+        ("/runs?quiet=1", "quiet"),
+        ("/runs/2", "uploading"),
+        ("/logs", "rendering"),
+        ("/logs?level=warning", "held"),
+        ("/system", "Checks"),
+    ],
+)
+def test_pages_render(client, path, expect):
+    status, body = client.get(path)
+    assert status == 200, body[:500]
+    assert expect in body
+    assert "{{" not in body and "Traceback" not in body
+
+
+def test_unknown_pages_404(client):
+    assert client.get("/nope")[0] == 404
+    assert client.get("/runs/999")[0] == 404
+    assert client.get("/recording?name=missing.mp4")[0] == 404
+
+
+def test_status_api(client):
+    status, body = client.get("/api/status")
+    data = json.loads(body)
+    assert status == 200
+    assert data["attention"] == 1
+    assert data["last"]["id"] == 3
+
+
+def test_favicon(client):
+    status, body = client.get("/favicon.svg")
+    assert status == 200 and body.startswith("<svg")
+
+
+def test_release_from_dashboard(client, populated):
+    status, r = client.post("/release", {"name": EARLY, "mode": "trim", "trim": "4:30:00"})
+    assert status == 200 and r["ok"], r
+    rec = StateStore(populated.cfg.paths.state_file).get(EARLY)
+    assert rec["stage"] == "seen" and rec["release"] == {"trim_seconds": 4.5 * 3600}
+    hist = history(populated)
+    try:
+        ev = hist.events_for(EARLY)[0]
+        assert ev["outcome"] == "released" and ev["run_id"] is None and "dashboard" in ev["detail"]
+    finally:
+        hist.close()
+
+
+def test_release_no_trim(client, populated):
+    status, r = client.post("/release", {"name": EARLY, "mode": "none"})
+    assert status == 200 and r["ok"], r
+    assert StateStore(populated.cfg.paths.state_file).get(EARLY)["release"] == {"trim_seconds": 0.0}
+
+
+def test_release_bad_input_is_an_error_not_a_crash(client, populated):
+    _, r = client.post("/release", {"name": EARLY, "mode": "trim", "trim": "soon"})
+    assert not r["ok"] and "isn't a time" in r["err"]
+    _, r = client.post("/release", {"name": SUNDAY, "mode": "none"})
+    assert not r["ok"] and "not held" in r["err"]
+    assert StateStore(populated.cfg.paths.state_file).get(EARLY)["stage"] == "held"
+
+
+def test_cross_site_post_refused(client, populated):
+    status, _ = client.post("/release", {"name": EARLY, "mode": "none"}, origin=False)
+    assert status == 403
+    assert StateStore(populated.cfg.paths.state_file).get(EARLY)["stage"] == "held"
+
+
+def test_password_required_when_set(populated):
+    c = Client(populated.cfg, password="s3cret")
+    try:
+        assert c.get("/")[0] == 401
+        assert c.get("/", auth="wrong")[0] == 401
+        assert c.get("/", auth="s3cret")[0] == 200
+    finally:
+        c.close()
+
+
+def test_monday_recording_page(tmp_path):
+    h = Harness(tmp_path)
+    h.add(MONDAY)
+    for _ in range(2):
+        hist = History.for_config(h.cfg)
+        run_once(h.cfg, h.deps, hist)
+        hist.close()
+    c = Client(h.cfg)
+    try:
+        status, body = c.get("/recording?" + urlencode({"name": MONDAY}, quote_via=quote))
+        assert status == 200 and "no trim" in body
+    finally:
+        c.close()

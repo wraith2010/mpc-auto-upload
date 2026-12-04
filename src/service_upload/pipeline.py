@@ -20,6 +20,7 @@ import contextlib
 import logging
 import shutil
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,7 @@ from . import render as render_mod
 from .config import Config
 from .decision import Action, Plan, TrimDecision, plan_recording, resolve_trim
 from .detect import Detection, DetectionError
+from .history import History, HistoryLogHandler
 from .render import RenderJob
 from .state import Stage, StateStore
 from .upload import Uploader, YouTubeUploader, make_title
@@ -62,6 +64,9 @@ class _Run:
     cfg: Config
     deps: Deps
     store: StateStore
+    history: History | None = None
+    stats: Counter = field(default_factory=Counter)
+    last_detection: Detection | None = field(default=None, init=False)
     _uploader: Uploader | None = field(default=None, init=False)
 
     @property
@@ -69,6 +74,38 @@ class _Run:
         if self._uploader is None:
             self._uploader = self.deps.uploader_factory(self.cfg)
         return self._uploader
+
+    def event(self, name: str, outcome: str, detail: str = "", data: dict | None = None) -> None:
+        """Count it for the run summary and record it for the dashboard."""
+        self.stats[outcome] += 1
+        if self.history is None:
+            return
+        try:
+            self.history.event(name, outcome, detail, data)
+        except Exception as exc:  # the dashboard's record must never break a run
+            log.warning("could not record history event for %s: %s", name, exc)
+
+
+def fmt_seconds(seconds: float | None) -> str:
+    """838 -> '13:58', 3725 -> '1:02:05'."""
+    if seconds is None:
+        return "–"
+    s = round(seconds)
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+def detection_record(det: Detection | None) -> dict | None:
+    if det is None:
+        return None
+    return {
+        "found": det.found,
+        "end_seconds": det.end_seconds,
+        "reason": det.reason,
+        "contrast": round(det.contrast, 3),
+        "run_seconds": round(det.run_seconds, 1),
+    }
 
 
 @contextlib.contextmanager
@@ -117,6 +154,7 @@ def _decide(run: _Run, path: Path, plan: Plan, rec: dict) -> TrimDecision:
     except DetectionError as exc:
         log.warning("%s: detection error: %s", path.name, exc)
         det = Detection(None, f"detection error: {exc}")
+    run.last_detection = det
     decision = resolve_trim(plan, det, sched)
     if decision.source == "clock":
         log.warning("%s: %s", path.name, decision.reason)
@@ -137,7 +175,8 @@ def _finish(run: _Run, name: str, rec: dict) -> None:
         shutil.move(str(src), str(run.cfg.paths.done_dir / name))
     if rec.get("render"):
         Path(rec["render"]).unlink(missing_ok=True)
-    run.store.update(name, stage=Stage.DONE)
+    run.store.update(name, stage=Stage.DONE, done_at=time.time())
+    run.event(name, "done", "original moved to the done folder", {"video_id": rec.get("video_id")})
 
 
 def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
@@ -152,17 +191,23 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
         now = run.deps.clock()
         if not _is_stable(path, rec or None, now, cfg.watch.min_age_minutes * 60):
             st = path.stat()
+            if not rec:
+                run.event(name, "new", "found in the watch folder", {"size": st.st_size})
             store.update(name, stage=Stage.SEEN, size=st.st_size, mtime=st.st_mtime)
             return Outcome(name, "waiting", "not yet stable")
 
+        run.last_detection = None
         decision = _decide(run, path, plan, rec)
+        det = detection_record(run.last_detection)
         if decision.action is Action.HOLD:
-            store.update(name, stage=Stage.HELD, reason=decision.reason)
+            store.update(name, stage=Stage.HELD, reason=decision.reason, held_at=time.time(), detection=det)
             log.warning("%s: held: %s", name, decision.reason)
+            run.event(name, "held", decision.reason, {"detection": det})
             return Outcome(name, "held", decision.reason)
 
         output = cfg.paths.work_dir / f"{path.stem}.rendered.mp4"
         log.info("%s: rendering (trim %.1fs, %s)", name, decision.trim_seconds, decision.source)
+        render_started = time.time()
         run.deps.render(
             RenderJob(
                 source=path,
@@ -180,6 +225,22 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
             trim_seconds=decision.trim_seconds,
             trim_source=decision.source,
             trim_reason=decision.reason,
+            detection=det,
+            rendered_at=time.time(),
+            render_seconds=round(time.time() - render_started, 1),
+            attempts=0,  # attempts counts consecutive failures
+            last_error=None,
+        )
+        run.event(
+            name,
+            "rendered",
+            f"trimmed {fmt_seconds(decision.trim_seconds)} ({decision.source}): {decision.reason}",
+            {
+                "trim_seconds": decision.trim_seconds,
+                "trim_source": decision.source,
+                "detection": det,
+                "render_seconds": rec["render_seconds"],
+            },
         )
         stage = Stage.RENDERED
 
@@ -197,7 +258,16 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
             tags=cfg.youtube.tags,
             category_id=cfg.youtube.category_id,
         )
-        rec = store.update(name, stage=Stage.UPLOADED, video_id=video_id, title=title)
+        rec = store.update(
+            name,
+            stage=Stage.UPLOADED,
+            video_id=video_id,
+            title=title,
+            uploaded_at=time.time(),
+            attempts=0,
+            last_error=None,
+        )
+        run.event(name, "uploaded", title, {"video_id": video_id, "title": title})
         stage = Stage.UPLOADED
 
     if stage is Stage.UPLOADED:
@@ -217,35 +287,57 @@ def _record_failure(run: _Run, name: str, exc: Exception) -> Outcome:
         fields.update(stage=Stage.HELD, reason=f"failed {attempts} times: {exc}")
     run.store.update(name, **fields)
     log.error("%s: %s", name, exc)
+    run.event(name, "error", str(exc)[-1000:], {"attempts": attempts, "held": "stage" in fields})
     return Outcome(name, "error", str(exc), error=True)
 
 
-def run_once(cfg: Config, deps: Deps | None = None) -> list[Outcome]:
+def run_once(cfg: Config, deps: Deps | None = None, history: History | None = None) -> list[Outcome]:
+    """One pass. With ``history``, the run, its events and its log go to the dashboard's record."""
     deps = deps or Deps()
     outcomes: list[Outcome] = []
     with _run_lock(cfg.paths.state_file):
-        run = _Run(cfg, deps, StateStore(cfg.paths.state_file))
-        if not cfg.paths.watch_dir.is_dir():
-            raise FileNotFoundError(f"watch dir does not exist: {cfg.paths.watch_dir}")
-
-        for path in sorted(p for p in cfg.paths.watch_dir.iterdir() if p.is_file()):
-            plan = plan_recording(path.name, cfg.schedule)
-            if plan is None:
-                continue  # not a recording: ignored entirely, not even recorded
-            try:
-                outcomes.append(_advance(run, path, plan))
-            except Exception as exc:
-                outcomes.append(_record_failure(run, path.name, exc))
-
-        # Uploaded but cleanup interrupted after the original was moved.
-        for name, rec in run.store.items():
-            if rec.get("stage") == Stage.UPLOADED.value and not (cfg.paths.watch_dir / name).exists():
-                _finish(run, name, rec)
-                outcomes.append(Outcome(name, "done", rec.get("video_id", "")))
+        run = _Run(cfg, deps, StateStore(cfg.paths.state_file), history)
+        handler = None
+        if history is not None:
+            history.begin_run(cfg.dashboard.history_days)
+            handler = HistoryLogHandler(history)
+            logging.getLogger("service_upload").addHandler(handler)
+        fatal: list[str] = []
+        try:
+            _scan(run, outcomes)
+        except Exception as exc:
+            fatal.append(f"run failed: {exc}")
+            raise
+        finally:
+            if history is not None:
+                logging.getLogger("service_upload").removeHandler(handler)
+                errors = [f"{o.name}: {o.message}" for o in outcomes if o.error] + fatal
+                history.end_run(dict(run.stats), errors)
     return outcomes
 
 
-def release(cfg: Config, name: str, trim_seconds: float) -> dict:
+def _scan(run: _Run, outcomes: list[Outcome]) -> None:
+    cfg = run.cfg
+    if not cfg.paths.watch_dir.is_dir():
+        raise FileNotFoundError(f"watch dir does not exist: {cfg.paths.watch_dir}")
+
+    for path in sorted(p for p in cfg.paths.watch_dir.iterdir() if p.is_file()):
+        plan = plan_recording(path.name, cfg.schedule)
+        if plan is None:
+            continue  # not a recording: ignored entirely, not even recorded
+        try:
+            outcomes.append(_advance(run, path, plan))
+        except Exception as exc:
+            outcomes.append(_record_failure(run, path.name, exc))
+
+    # Uploaded but cleanup interrupted after the original was moved.
+    for name, rec in run.store.items():
+        if rec.get("stage") == Stage.UPLOADED.value and not (cfg.paths.watch_dir / name).exists():
+            _finish(run, name, rec)
+            outcomes.append(Outcome(name, "done", rec.get("video_id", "")))
+
+
+def release(cfg: Config, name: str, trim_seconds: float, via: str = "command line") -> dict:
     """Clear a hold so the next run processes ``name`` with a manual trim."""
     with _run_lock(cfg.paths.state_file):
         store = StateStore(cfg.paths.state_file)
@@ -256,7 +348,7 @@ def release(cfg: Config, name: str, trim_seconds: float) -> dict:
             raise ValueError(f"{name} is {rec.get('stage')}, not held")
         src = cfg.paths.watch_dir / name
         st = src.stat()
-        return store.update(
+        store.update(
             name,
             stage=Stage.SEEN,
             size=st.st_size,
@@ -265,3 +357,18 @@ def release(cfg: Config, name: str, trim_seconds: float) -> dict:
             attempts=0,
             reason=None,
         )
+        _record_release(cfg, name, trim_seconds, via)
+        return store.get(name)
+
+
+def _record_release(cfg: Config, name: str, trim_seconds: float, via: str) -> None:
+    try:
+        history = History.for_config(cfg)
+    except Exception as exc:
+        log.warning("could not record the release of %s: %s", name, exc)
+        return
+    try:
+        detail = f"released from the {via}: " + (f"trim {fmt_seconds(trim_seconds)}" if trim_seconds else "no trim")
+        history.event(name, "released", detail, {"trim_seconds": trim_seconds, "via": via})
+    finally:
+        history.close()

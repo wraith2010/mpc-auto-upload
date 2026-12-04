@@ -8,38 +8,34 @@ import sys
 
 from . import __version__
 from .config import ConfigError, default_config_path, load_config
-from .render import tool_version
 
 
 def _cmd_run(cfg, args) -> int:
+    from .history import History
     from .pipeline import run_once
 
-    outcomes = run_once(cfg)
+    try:
+        history = History.for_config(cfg)
+    except Exception as exc:  # the dashboard's record is optional; uploading isn't
+        logging.getLogger("service_upload").warning("run history unavailable: %s", exc)
+        history = None
+    try:
+        outcomes = run_once(cfg, history=history)
+    finally:
+        if history is not None:
+            history.close()
     for o in outcomes:
         logging.getLogger("service_upload").info("%s: %s %s", o.name, o.status, o.message)
     return 1 if any(o.error for o in outcomes) else 0
 
 
 def _cmd_check(cfg, args) -> int:
-    ok = True
+    from .checks import health_checks
 
-    def report(label: str, good: bool, detail: str = "") -> None:
-        nonlocal ok
-        ok &= good
-        print(f"[{'ok' if good else 'FAIL'}] {label}{': ' + detail if detail else ''}")
-
-    for name, exe in (("ffmpeg", cfg.tools.ffmpeg), ("ffprobe", cfg.tools.ffprobe)):
-        version = tool_version(exe)
-        report(name, version is not None, version or f"{exe} not found on PATH")
-    p = cfg.paths
-    for label, path in (("watch_dir", p.watch_dir), ("work_dir", p.work_dir), ("done_dir", p.done_dir)):
-        report(label, path.is_dir(), str(path))
-    for label, path in (("intro_clip", p.intro_clip), ("preroll_reference", p.preroll_reference)):
-        report(label, path.is_file(), str(path))
-    report("state dir", p.state_file.parent.is_dir(), str(p.state_file.parent))
-    report("client_secrets", cfg.youtube.client_secrets.is_file(), str(cfg.youtube.client_secrets))
-    report("token", cfg.youtube.token.is_file(), str(cfg.youtube.token))
-    return 0 if ok else 1
+    checks = health_checks(cfg)
+    for c in checks:
+        print(f"[{'ok' if c.ok else 'FAIL'}] {c.label}: {c.detail}")
+    return 0 if all(c.ok for c in checks) else 1
 
 
 def _cmd_status(cfg, args) -> int:
@@ -59,9 +55,15 @@ def _cmd_release(cfg, args) -> int:
     from .pipeline import release
 
     trim = 0.0 if args.no_trim else args.trim
-    release(cfg, args.name, trim)
+    release(cfg, args.name, trim, via="command line")
     print(f"released {args.name} (trim {trim:.1f}s); it will be processed on the next run")
     return 0
+
+
+def _cmd_web(cfg, args) -> int:
+    from .web import run_server
+
+    return run_server(cfg, args.bind, args.port)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -91,6 +93,11 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--trim", type=float, help="seconds to cut from the start")
     group.add_argument("--no-trim", action="store_true", help="keep the whole recording")
     rel.set_defaults(func=_cmd_release)
+
+    web = sub.add_parser("web", help="serve the dashboard (what service-upload-web.service runs)")
+    web.add_argument("--bind", help="address to listen on (default: dashboard.bind from the config)")
+    web.add_argument("--port", type=int, help="port (default: dashboard.port from the config)")
+    web.set_defaults(func=_cmd_web)
     return parser
 
 

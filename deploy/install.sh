@@ -65,14 +65,34 @@ fi
 log "systemd units"
 install -m 0644 "$REPO_DIR/systemd/service-upload.service" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload.timer" /etc/systemd/system/
-if [[ "$VIDEO_ROOT" != /srv/video || "$STATE_DIR" != /var/lib/service-upload ]]; then
-    sed -i -e "s#/srv/video#${VIDEO_ROOT}#g" -e "s#/var/lib/service-upload#${STATE_DIR}#g" \
-        /etc/systemd/system/service-upload.service
-fi
-if [[ "$SERVICE_USER" != svcupload ]]; then
-    sed -i "s#=svcupload\$#=${SERVICE_USER}#" /etc/systemd/system/service-upload.service
-fi
+install -m 0644 "$REPO_DIR/systemd/service-upload-web.service" /etc/systemd/system/
+for unit in service-upload.service service-upload-web.service; do
+    if [[ "$VIDEO_ROOT" != /srv/video || "$STATE_DIR" != /var/lib/service-upload ]]; then
+        sed -i -e "s#/srv/video#${VIDEO_ROOT}#g" -e "s#/var/lib/service-upload#${STATE_DIR}#g" \
+            "/etc/systemd/system/$unit"
+    fi
+    if [[ "$SERVICE_USER" != svcupload ]]; then
+        sed -i "s#=svcupload\$#=${SERVICE_USER}#" "/etc/systemd/system/$unit"
+    fi
+done
 systemctl daemon-reload
+
+log "Dashboard"
+if [[ ! -f "$CONFIG_DIR/env" ]]; then
+    install -m 0640 -o root -g "$SERVICE_USER" /dev/null "$CONFIG_DIR/env"
+    echo "# WEB_PASSWORD=change-me   # uncomment to require a password for the dashboard" > "$CONFIG_DIR/env"
+    log "  wrote $CONFIG_DIR/env (dashboard password, off by default)"
+fi
+if [[ -d /etc/polkit-1/rules.d ]]; then
+    sed "s#\"svcupload\"#\"${SERVICE_USER}\"#" "$REPO_DIR/deploy/50-service-upload.rules" \
+        > /etc/polkit-1/rules.d/50-service-upload.rules
+    log "  polkit rule installed: the dashboard's Run now button can start a run"
+else
+    warn "polkit isn't installed, so the dashboard's Run now button won't work (apt-get install polkitd, then re-run)"
+fi
+systemctl enable service-upload-web.service
+systemctl restart service-upload-web.service
+log "  dashboard: http://$(hostname -I 2>/dev/null | awk '{print $1}'):8086/ (port is dashboard.port in the config)"
 
 missing=()
 for f in "$STATE_DIR/client_secrets.json" "$STATE_DIR/token.json" \

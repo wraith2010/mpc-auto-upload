@@ -51,3 +51,8 @@ render:
 tools:
   ffmpeg: ffmpeg
   ffprobe: ffprobe
+
+dashboard:
+  bind: 0.0.0.0                   # web dashboard (service-upload web); set WEB_PASSWORD in its env file
+  port: 8086
+  history_days: 365               # keep runs with activity this long; quiet runs a week
