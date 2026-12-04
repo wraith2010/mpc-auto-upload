@@ -96,6 +96,12 @@ def fmt_seconds(seconds: float | None) -> str:
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
 
+def preroll_reference(cfg: Config) -> Path | None:
+    """The pre-roll file if there is one; None means learn the loop from each recording."""
+    ref = cfg.paths.preroll_reference
+    return ref if ref is not None and ref.is_file() else None
+
+
 def detection_record(det: Detection | None) -> dict | None:
     if det is None:
         return None
@@ -105,6 +111,7 @@ def detection_record(det: Detection | None) -> dict | None:
         "reason": det.reason,
         "contrast": round(det.contrast, 3),
         "run_seconds": round(det.run_seconds, 1),
+        "loop_seconds": round(det.loop_seconds, 1),
     }
 
 
@@ -146,10 +153,12 @@ def _decide(run: _Run, path: Path, plan: Plan, rec: dict) -> TrimDecision:
     try:
         det = run.deps.detect(
             path,
-            cfg.paths.preroll_reference,
+            preroll_reference(cfg),
             search_start=plan.search_start,
             search_end=min(plan.search_end, duration),
             ffmpeg=cfg.tools.ffmpeg,
+            # Before where the clock would cut, it's pre-roll: learn the loop there.
+            learn_end=plan.clock_cut,
         )
     except DetectionError as exc:
         log.warning("%s: detection error: %s", path.name, exc)

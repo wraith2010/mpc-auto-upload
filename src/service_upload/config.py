@@ -35,7 +35,9 @@ class Paths:
     done_dir: Path
     state_file: Path
     intro_clip: Path
-    preroll_reference: Path
+    # A file of the pre-roll loop. Optional: without one (or if it's missing),
+    # the loop is learned from the opening of each recording.
+    preroll_reference: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -156,8 +158,8 @@ def config_from_dict(raw: dict) -> Config:
         raise ConfigError("config root must be a mapping")
 
     p = _known(_section(raw, "paths"), "paths", Paths)
-    _require(p, "paths", tuple(Paths.__dataclass_fields__))
-    paths = Paths(**{k: Path(v) for k, v in p.items()})
+    _require(p, "paths", tuple(k for k in Paths.__dataclass_fields__ if k != "preroll_reference"))
+    paths = Paths(**{k: Path(v) if v else None for k, v in p.items()})
 
     y = dict(_known(_section(raw, "youtube"), "youtube", YouTubeSettings))
     _require(y, "youtube", ("client_secrets", "token"))

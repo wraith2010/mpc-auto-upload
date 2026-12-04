@@ -37,7 +37,7 @@ from .checks import health_checks
 from .config import Config
 from .decision import FILENAME_RE, plan_recording
 from .history import History
-from .pipeline import fmt_seconds, release
+from .pipeline import fmt_seconds, preroll_reference, release
 from .state import StateStore
 
 log = logging.getLogger("service_upload.web")
@@ -1432,6 +1432,10 @@ class App:
             (
                 "Audio search window",
                 f"{s.search_before_minutes:.0f} min before to {s.search_after_minutes:.0f} min after",
+            ),
+            (
+                "Pre-roll reference",
+                str(preroll_reference(cfg) or "learned from the opening of each recording"),
             ),
             ("Held when audio and clock differ by", f"more than {s.max_disagreement_minutes:.0f} min"),
             ("Held when recording starts", f"more than {s.max_early_minutes:.0f} min early"),

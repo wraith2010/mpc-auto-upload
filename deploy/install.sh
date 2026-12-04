@@ -145,7 +145,7 @@ fi
 
 missing=()
 for f in "$STATE_DIR/client_secrets.json" "$STATE_DIR/token.json" \
-         "$VIDEO_ROOT/assets/intro.mp4" "$VIDEO_ROOT/assets/preroll.mp4"; do
+         "$VIDEO_ROOT/assets/intro.mp4"; do
     [[ -f "$f" ]] || missing+=("$f")
 done
 for f in "$STATE_DIR/client_secrets.json" "$STATE_DIR/token.json"; do

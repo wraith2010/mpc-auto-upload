@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from service_upload import detect
-from tests.conftest import TRANSITION
+from tests.conftest import LOOP_SECONDS, SELF_PREROLL, SELF_PREROLL_LONG, TRANSITION
 
 TOLERANCE = 1.5  # seconds
 
@@ -86,3 +86,45 @@ def test_decide_bridges_short_dropout():
 def test_decide_refuses_uniform_scores():
     rng = np.random.default_rng(0)
     assert not detect.decide(rng.normal(0.5, 0.03, frames(120)).astype(np.float32)).found
+
+
+# --- learning the loop from the recording -----------------------------------
+
+
+def learn(audio_dir, ffmpeg_exe, name, learn_end, **kw):
+    return detect.find_preroll_end(audio_dir / f"{name}.mp4", None, ffmpeg=ffmpeg_exe, learn_end=learn_end, **kw)
+
+
+def test_learns_loop_from_recording(audio_dir, ffmpeg_exe):
+    det = learn(audio_dir, ffmpeg_exe, "cycles", learn_end=60.0)
+    assert det.found, det.reason
+    assert abs(det.end_seconds - SELF_PREROLL) <= TOLERANCE
+    assert abs(det.loop_seconds - LOOP_SECONDS) < 0.1
+    assert "learned from the recording" in det.reason
+
+
+def test_learned_loop_is_the_loop_not_a_multiple(audio_dir, ffmpeg_exe):
+    det = learn(audio_dir, ffmpeg_exe, "many_cycles", learn_end=140.0)
+    assert det.found, det.reason
+    assert abs(det.loop_seconds - LOOP_SECONDS) < 0.1
+    assert abs(det.end_seconds - SELF_PREROLL_LONG) <= TOLERANCE
+
+
+def test_learning_window_too_short_refuses(audio_dir, ffmpeg_exe):
+    det = learn(audio_dir, ffmpeg_exe, "cycles", learn_end=30.0)  # under two loops
+    assert not det.found and "too short to learn" in det.reason
+
+
+def test_no_repeating_audio_refuses(audio_dir, ffmpeg_exe):
+    det = learn(audio_dir, ffmpeg_exe, "live_only", learn_end=90.0)
+    assert not det.found and "no repeating pre-roll" in det.reason
+
+
+def test_lag_similarity_matches_brute_force():
+    rng = np.random.default_rng(0)
+    f = rng.normal(size=(300, detect.N_MELS)).astype(np.float32)
+    f /= np.linalg.norm(f, axis=1, keepdims=True)
+    fast = detect._lag_similarity(f, 50)
+    for lag in (0, 1, 17, 50):
+        brute = np.mean(np.sum(f[: 300 - lag] * f[lag:], axis=1))
+        assert abs(fast[lag] - brute) < 1e-6

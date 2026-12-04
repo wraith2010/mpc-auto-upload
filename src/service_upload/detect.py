@@ -1,6 +1,15 @@
-"""Find where a known, looping pre-roll clip stops playing in a recording.
+"""Find where a looping pre-roll stops playing in a recording.
 
-Before the service, a canned pre-roll mp4 loops on-stream. We have that file.
+Before the service, a pre-roll loops on-stream. The reference loop comes from
+one of two places:
+
+- a file of the pre-roll, if one is configured; or
+- the recording itself (``reference=None``). The opening minutes are the
+  pre-roll cycling, so the lag at which that audio best repeats is the loop
+  length, and one cycle of it is the reference. See ``learn_loop``. Nothing
+  to keep up to date when the pre-roll changes, and the reference has been
+  through the same stream, codec and room as the rest of the recording.
+
 This module decodes the audio of both, turns them into log-mel spectrogram
 frames, and asks, for every frame of the recording: "does this frame and the
 couple of seconds around it line up with *some* stretch of the reference
@@ -42,7 +51,7 @@ The module depends only on numpy and an ``ffmpeg`` binary.
 from __future__ import annotations
 
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +80,14 @@ MIN_TAIL_SECONDS = 20.0  # non-matching audio required after the transition
 MAX_GAP_SECONDS = 1.0  # dropouts this short inside a run are bridged
 OTSU_BINS = 64
 
+# --- Learning the loop from the recording -------------------------------------
+LEARN_MAX_SECONDS = 600.0  # use at most this much of the opening
+LEARN_SKIP_SECONDS = 2.0  # skip the first moments (encoder start-up, fades)
+MIN_PERIOD_SECONDS = 15.0  # shorter repeats are beats and bars, not the loop
+MIN_CYCLES = 2.0  # the opening must hold at least this many loops
+MIN_PERIOD_PROMINENCE = 0.1  # loop-lag similarity must stand this far above the typical lag
+PERIOD_TOLERANCE = 0.02  # prefer the shortest lag scoring this close to the best (not 2x, 3x the loop)
+
 
 class DetectionError(RuntimeError):
     """Audio couldn't be decoded or the inputs are unusable."""
@@ -85,6 +102,7 @@ class Detection:
     contrast: float = 0.0
     threshold: float = 0.0
     run_seconds: float = 0.0
+    loop_seconds: float = 0.0  # length of the loop learned from the recording (0 with a reference file)
 
     @property
     def found(self) -> bool:
@@ -191,6 +209,49 @@ def _reference_features(samples: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# Learning the loop
+# ---------------------------------------------------------------------------
+
+
+def _lag_similarity(feat: np.ndarray, max_lag: int) -> np.ndarray:
+    """Mean cosine similarity of frame i to frame i + lag, for lag in 0..max_lag.
+
+    Summed per-band autocorrelation via FFT, so the whole opening costs
+    O(n log n) rather than an n x n similarity matrix.
+    """
+    n = feat.shape[0]
+    size = 1 << (2 * n - 1).bit_length()
+    spec = np.fft.rfft(feat.astype(np.float64), n=size, axis=0)
+    power = (spec.real**2 + spec.imag**2).sum(axis=1)
+    ac = np.fft.irfft(power, n=size)[: max_lag + 1]
+    return ac / (n - np.arange(max_lag + 1))
+
+
+def learn_loop(samples: np.ndarray) -> tuple[np.ndarray | None, float, str]:
+    """One cycle of the loop playing in ``samples``: (cycle samples, seconds, reason).
+
+    Returns (None, 0, why) when the audio doesn't clearly repeat.
+    """
+    feat = _features_from_chunks([samples])
+    n = feat.shape[0]
+    min_lag = round(MIN_PERIOD_SECONDS * FRAME_RATE)
+    max_lag = int(n / MIN_CYCLES)
+    if max_lag <= min_lag:
+        return None, 0.0, f"only {n / FRAME_RATE:.0f}s of opening audio: too short to learn the pre-roll loop"
+    sims = _lag_similarity(feat, max_lag)[min_lag:]
+    best = float(sims.max())
+    typical = float(np.median(sims))
+    if best < MIN_MATCH_SCORE or best - typical < MIN_PERIOD_PROMINENCE:
+        return None, 0.0, f"no repeating pre-roll in the opening audio (best repeat {best:.2f}, typical {typical:.2f})"
+    # The loop repeats at 2x and 3x its length too; take the first peak that
+    # scores about as well as the best.
+    first = int(np.flatnonzero(sims >= best - PERIOD_TOLERANCE)[0])
+    peak = first + int(np.argmax(sims[first : first + round(FRAME_RATE)]))
+    lag = min_lag + peak
+    return samples[: lag * HOP], lag / FRAME_RATE, "ok"
+
+
+# ---------------------------------------------------------------------------
 # Matching
 # ---------------------------------------------------------------------------
 
@@ -294,26 +355,47 @@ def decide(scores: np.ndarray, start: float = 0.0) -> Detection:
 # ---------------------------------------------------------------------------
 
 
+def _pcm(path: Path, start: float, duration: float | None, ffmpeg: str) -> np.ndarray:
+    return np.concatenate(list(_iter_pcm(path, start, duration, ffmpeg)) or [np.zeros(0, np.float32)])
+
+
 def find_preroll_end(
     recording: Path | str,
-    reference: Path | str,
+    reference: Path | str | None = None,
     search_start: float = 0.0,
     search_end: float | None = None,
     ffmpeg: str = "ffmpeg",
+    learn_end: float | None = None,
 ) -> Detection:
-    """Find where ``reference`` (a looping clip) stops playing in ``recording``.
+    """Find where the looping pre-roll stops playing in ``recording``.
+
+    ``reference`` is a file of the loop; None learns it from the recording's
+    opening, up to ``learn_end`` seconds (which should be before the service
+    could have started) and at most ``LEARN_MAX_SECONDS``.
 
     Only ``[search_start, search_end)`` seconds of the recording are examined.
     The returned ``end_seconds`` is absolute (from the start of the recording).
     """
-    ref_samples = np.concatenate(list(_iter_pcm(Path(reference), 0.0, None, ffmpeg)) or [np.zeros(0, np.float32)])
-    if ref_samples.size < SMOOTH_SECONDS * 2 * SAMPLE_RATE:
-        raise DetectionError(f"reference {reference} is too short or has no audio")
+    loop_seconds = 0.0
+    if reference is None:
+        end = LEARN_MAX_SECONDS if learn_end is None else min(LEARN_MAX_SECONDS, float(learn_end))
+        opening = _pcm(Path(recording), LEARN_SKIP_SECONDS, max(0.0, end - LEARN_SKIP_SECONDS), ffmpeg)
+        ref_samples, loop_seconds, why = learn_loop(opening)
+        if ref_samples is None:
+            return Detection(None, why)
+    else:
+        ref_samples = _pcm(Path(reference), 0.0, None, ffmpeg)
+        if ref_samples.size < SMOOTH_SECONDS * 2 * SAMPLE_RATE:
+            raise DetectionError(f"reference {reference} is too short or has no audio")
     ref = _reference_features(ref_samples)
 
     start = max(0.0, float(search_start))
     duration = None if search_end is None else max(0.0, float(search_end) - start)
     rec = _features_from_chunks(_iter_pcm(Path(recording), start, duration, ffmpeg))
     if rec.shape[0] == 0:
-        return Detection(None, "no audio in search window")
-    return decide(_match_scores(rec, ref), start)
+        return Detection(None, "no audio in search window", loop_seconds=loop_seconds)
+    det = decide(_match_scores(rec, ref), start)
+    if not loop_seconds:
+        return det
+    m, s = divmod(round(loop_seconds), 60)
+    return replace(det, loop_seconds=loop_seconds, reason=f"{det.reason} ({m}:{s:02d} loop learned from the recording)")

@@ -45,7 +45,7 @@ net0: name=eth0,bridge=vmbr0,ip=dhcp      # TODO(confirm)
 | `/srv/video/incoming` | data mount | no | OBS recordings arrive here |
 | `/srv/video/work` | data mount | no | Scratch renders, deleted after upload |
 | `/srv/video/done` | data mount | no | Originals after successful upload (prune manually or with a cron job) |
-| `/srv/video/assets` | data mount | no | `intro.mp4`, `preroll.mp4` (keep a copy elsewhere) |
+| `/srv/video/assets` | data mount | no | `intro.mp4` (keep a copy elsewhere) |
 | `/var/lib/service-upload/state.json` | rootfs | **yes** | Per-recording stages and YouTube video IDs |
 | `/var/lib/service-upload/{client_secrets,token}.json` | rootfs | **yes** | OAuth credentials, mode 600, owner `svcupload` |
 | `/etc/service-upload/config.yaml` | rootfs | **yes** | Live config |

@@ -84,3 +84,13 @@ def test_state_store_roundtrip_is_atomic(tmp_path):
     s.update("a.mp4", stage="seen", size=3)
     assert not (tmp_path / "s" / "state.json.tmp").exists()
     assert StateStore(tmp_path / "s" / "state.json").get("a.mp4")["size"] == 3
+
+
+def test_preroll_reference_is_optional():
+    raw = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    assert "preroll_reference" not in raw["paths"]  # the example learns the loop
+    assert config_from_dict(raw).paths.preroll_reference is None
+    raw["paths"]["preroll_reference"] = None
+    assert config_from_dict(raw).paths.preroll_reference is None
+    raw["paths"]["preroll_reference"] = "/x/preroll.mp4"
+    assert config_from_dict(raw).paths.preroll_reference == Path("/x/preroll.mp4")

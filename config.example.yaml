@@ -12,7 +12,10 @@ paths:
   work_dir: /PATH/TO/video/work               # scratch renders (large; keep out of backups)
   done_dir: /PATH/TO/video/done               # originals move here after upload
   intro_clip: /PATH/TO/video/assets/intro.mp4 # branded intro (must have an audio track)
-  preroll_reference: /PATH/TO/video/assets/preroll.mp4  # the canned pre-roll that loops before service
+  # Optional. Leave unset and the pre-roll loop is learned from the opening of
+  # each recording, so nothing needs updating when the pre-roll changes. Set it
+  # only to pin detection to an exact file of the loop.
+  # preroll_reference: /PATH/TO/video/assets/preroll.mp4
   state_file: /PATH/TO/state/state.json       # keep on backed-up storage, NOT the scratch mount
 
 youtube:

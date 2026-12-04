@@ -18,12 +18,18 @@ systemd timer checks the recordings folder. For each finished recording it:
 The bulletin says Sunday 10:30, but services start when they start. Cutting
 by the clock alone either clips the opening or leaves minutes of pre-roll in.
 
-Before the service, a canned **pre-roll video loops on-stream**. We have that
-exact file, so the question becomes "when does the known clip stop playing?"
+Before the service, a **pre-roll loops on-stream**: a few clips with music
+and text over them, cycling until the service starts. The question is "when
+does the loop stop playing?"
 [`detect.py`](src/service_upload/detect.py) answers it from the audio:
 
-- Both the recording and the reference clip become **log-mel spectrogram**
-  frames, normalised so a different codec, bitrate or volume doesn't matter.
+- **It learns the loop from the recording itself.** The opening minutes are
+  the pre-roll cycling, so the lag at which that audio repeats best is the
+  loop length, and one cycle of it becomes this week's reference. When the
+  pre-roll changes, there's nothing to update. (You can pin an exact file
+  instead with `paths.preroll_reference`.)
+- The recording and the reference become **log-mel spectrogram** frames,
+  normalised so a different codec, bitrate or volume doesn't matter.
 - Each recording frame is compared with every point in the reference loop.
   While the pre-roll plays, matches line up on a **diagonal** at a constant
   offset into the loop, wrapping at the loop seam. Averaging along that
@@ -31,9 +37,9 @@ exact file, so the question becomes "when does the known clip stop playing?"
 - An **adaptive threshold** (Otsu) separates "this is the pre-roll" from
   "this isn't" for each recording. The trim point is the end of the last
   sustained pre-roll run with live audio after it.
-- When the evidence is weak, it **refuses** rather than guessing: no pre-roll
-  found, pre-roll still playing at the end of the search window, or a run
-  too short to count.
+- When the evidence is weak, it **refuses** rather than guessing: no
+  repeating loop at the start, no pre-roll found, pre-roll still playing at
+  the end of the search window, or a run too short to count.
 
 The clock still has two jobs: it decides **where to search** (a window around
 10:30), and it's the **fallback** when detection refuses. It never overrides
@@ -198,14 +204,15 @@ directories, installs into a venv at `/opt/service-upload/venv`, and writes
 the systemd units, starts the dashboard, and turns on auto-deploy (below).
 Re-running it is safe; it upgrades in place.
 
-Then copy in the four files it asks for:
+Then copy in the three files it asks for:
 
 ```
 /var/lib/service-upload/client_secrets.json   (mode 600, owner svcupload)
 /var/lib/service-upload/token.json            (mode 600, owner svcupload)
 /srv/video/assets/intro.mp4                   (must have an audio track)
-/srv/video/assets/preroll.mp4                 (the exact pre-roll file played on stream)
 ```
+
+No pre-roll file is needed: the loop is learned from each recording.
 
 Re-run `./deploy/install.sh`. Once the files are present it enables the
 timer and runs `service-upload check`.
@@ -334,8 +341,9 @@ is also held.
 `/srv/video/done` and are kept until you prune them.
 
 **Fallbacks.** Each clock-fallback trim logs a warning with the reason
-detection refused. If that happens every week, check that `preroll.mp4` is
-still the file actually played on stream.
+detection refused. If that happens every week, check that the recording
+starts while the pre-roll is still cycling (at least two full loops before
+the service) and that the pre-roll has its music in the stream mix.
 
 **Troubleshooting `226/NAMESPACE`.** If the service fails with this status,
 the container doesn't allow systemd sandboxing. Enable `nesting=1` on the CT,

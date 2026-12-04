@@ -51,14 +51,16 @@ class Harness:
         self.uploader = FakeUploader()
         self.renders: list = []
         self.detections: list = []
+        self.detect_calls: list = []
         self.detection = Detection(1100.0, "pre-roll end detected", contrast=0.3)
         self.duration = 5400.0
         self.now = NOW
         self.render_fails = 0
         self.uploader_factory_calls = 0
 
-    def _detect(self, path, reference, *, search_start, search_end, ffmpeg):
+    def _detect(self, path, reference, *, search_start, search_end, ffmpeg, learn_end=None):
         self.detections.append((path.name, search_start, search_end))
+        self.detect_calls.append({"reference": reference, "learn_end": learn_end})
         if isinstance(self.detection, Exception):
             raise self.detection
         return self.detection
@@ -148,6 +150,25 @@ def test_audio_detection_drives_the_trim(h):
     assert h.state(SUNDAY)["trim_source"] == "audio"
     (_name, start, end) = h.detections[0]
     assert start == 0.0 and end == 898.0 + 20 * 60
+
+
+def test_loop_learned_from_recording_without_a_preroll_file(h):
+    h.add(SUNDAY)
+    h.run()
+    h.run()
+    (call,) = h.detect_calls
+    assert call["reference"] is None  # no assets/preroll.mp4 in the harness
+    assert call["learn_end"] == 838.0  # the clock cut: before it, the recording is pre-roll
+
+
+def test_preroll_file_used_when_present(h):
+    ref = h.cfg.paths.preroll_reference
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    ref.write_bytes(b"loop")
+    h.add(SUNDAY)
+    h.run()
+    h.run()
+    assert h.detect_calls[0]["reference"] == ref
 
 
 def test_search_window_clamped_to_duration(h):

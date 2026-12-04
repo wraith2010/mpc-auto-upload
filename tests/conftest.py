@@ -105,6 +105,8 @@ PREROLL_PHASE = 7.3  # recording starts this far into the loop
 TRANSITION = 47.7  # pre-roll is cut off here (7.3 + 47.7 = 55.0 -> mid-loop)
 LIVE_SECONDS = 70.0
 NOISE_DB = -35.0
+SELF_PREROLL = 75.0  # ~3.7 loops before the transition
+SELF_PREROLL_LONG = 150.0  # ~7.4 loops: the opening also repeats at 2x and 3x the loop
 
 
 def reference_loop() -> np.ndarray:
@@ -149,4 +151,7 @@ def audio_dir(tmp_path_factory, ffmpeg_exe) -> Path:
     make("live_only", with_noise(live_segment(90.0)), *rec_args)
     make("preroll_only", with_noise(preroll_segment(90.0)), *rec_args)
     make("short_preroll", with_noise(np.concatenate([preroll_segment(8.0), live_segment(80.0)])), *rec_args)
+    # For learning the loop from the recording: several cycles before the service.
+    make("cycles", with_noise(np.concatenate([preroll_segment(SELF_PREROLL), live_segment(70.0)])), *rec_args)
+    make("many_cycles", with_noise(np.concatenate([preroll_segment(SELF_PREROLL_LONG), live_segment(60.0)])), *rec_args)
     return d

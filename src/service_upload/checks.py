@@ -25,8 +25,13 @@ def health_checks(cfg: Config) -> list[Check]:
     for label, path in (("watch_dir", p.watch_dir), ("work_dir", p.work_dir), ("done_dir", p.done_dir)):
         out.append(Check("Folders", label, path.is_dir(), str(path)))
     out.append(Check("Folders", "state dir", p.state_file.parent.is_dir(), str(p.state_file.parent)))
-    for label, path in (("intro_clip", p.intro_clip), ("preroll_reference", p.preroll_reference)):
-        out.append(Check("Assets", label, path.is_file(), str(path)))
+    out.append(Check("Assets", "intro_clip", p.intro_clip.is_file(), str(p.intro_clip)))
+    ref = p.preroll_reference
+    if ref is not None and ref.is_file():
+        out.append(Check("Assets", "preroll_reference", True, f"{ref} (fixed reference file)"))
+    else:  # optional: not having one is the normal case
+        where = f"{ref} not present; " if ref is not None else ""
+        out.append(Check("Assets", "preroll_reference", True, f"{where}loop learned from each recording"))
     out.append(
         Check("Credentials", "client_secrets", cfg.youtube.client_secrets.is_file(), str(cfg.youtube.client_secrets))
     )
