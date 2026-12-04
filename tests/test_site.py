@@ -104,11 +104,12 @@ def test_values_are_html_escaped(tmp_path):
 
 
 def test_refuses_to_build_with_todo_values(tmp_path):
-    with pytest.raises(site_build.BuildError, match="fill in"):
-        site_build.build(ROOT / "site" / "site.json", tmp_path / "out")
+    cfg = tmp_path / "site.json"
+    cfg.write_text(json.dumps({**VALUES, "contact_email": "TODO: an address"}), encoding="utf-8")
+    with pytest.raises(site_build.BuildError, match="fill in contact_email"):
+        site_build.build(cfg, tmp_path / "out")
 
 
-def test_committed_config_is_still_placeholders():
-    """Real names/addresses are filled in deliberately, not by accident in a test fixture."""
-    values = json.loads((ROOT / "site" / "site.json").read_text(encoding="utf-8"))
-    assert set(site_build.REQUIRED) <= set(values)
+def test_committed_config_builds(tmp_path):
+    """The real site.json is complete, so the Pages deploy can build it."""
+    site_build.build(ROOT / "site" / "site.json", tmp_path / "out")
