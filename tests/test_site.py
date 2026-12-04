@@ -103,6 +103,15 @@ def test_values_are_html_escaped(tmp_path):
     assert "St &lt;Mark&gt; &amp; All" in (tmp_path / "out" / "index.html").read_text(encoding="utf-8")
 
 
+def test_verification_tag_only_when_configured(tmp_path, built):
+    assert "google-site-verification" not in (built / "index.html").read_text(encoding="utf-8")
+    cfg = tmp_path / "with-token.json"
+    cfg.write_text(json.dumps({**VALUES, "google_site_verification": "abc_123-XYZ"}), encoding="utf-8")
+    site_build.build(cfg, tmp_path / "out2")
+    head = (tmp_path / "out2" / "index.html").read_text(encoding="utf-8").split("</head>")[0]
+    assert '<meta name="google-site-verification" content="abc_123-XYZ">' in head
+
+
 def test_refuses_to_build_with_todo_values(tmp_path):
     cfg = tmp_path / "site.json"
     cfg.write_text(json.dumps({**VALUES, "contact_email": "TODO: an address"}), encoding="utf-8")

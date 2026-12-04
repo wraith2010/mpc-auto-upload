@@ -41,7 +41,11 @@ def load_values(config: Path, allow_todo: bool = False) -> dict[str, str]:
     if todo and not allow_todo:
         raise BuildError(f"{config.name}: fill in {', '.join(todo)} before building")
     values["site_url"] = str(values["site_url"]).rstrip("/")
-    return {k: html.escape(str(v)) for k, v in values.items()}
+    escaped = {k: html.escape(str(v)) for k, v in values.items()}
+    # Google Search Console ownership tag, only when a token is configured.
+    token = escaped.get("google_site_verification", "").strip()
+    escaped["verification_meta"] = f'<meta name="google-site-verification" content="{token}">' if token else ""
+    return escaped
 
 
 def fill(text: str, values: dict[str, str], where: str) -> str:
