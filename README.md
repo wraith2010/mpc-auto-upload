@@ -130,8 +130,8 @@ src/service_upload/
   web.py         the dashboard (`service-upload web`)
   cli.py         `service-upload` entry point
   authorize.py   `service-upload-authorize` (one-time, on a desktop)
-systemd/         service + 15-minute timer, dashboard service
-deploy/          install.sh for the container, polkit rule for Run now
+systemd/         service + 15-minute timer, dashboard service, auto-deploy timer
+deploy/          install.sh, auto-deploy.sh + ci_status.py, polkit rule for Run now
 docs/            lxc-spec.md: container spec and reasoning
 tests/           pytest suite (synthetic audio; no real recordings)
 ```
@@ -186,16 +186,17 @@ YouTube access than this tool needs.
 ### 2. Install on the container
 
 ```bash
-git clone <this repo> /root/service-upload && cd /root/service-upload
-sudo ./deploy/install.sh
+apt-get install -y git
+git clone https://github.com/wraith2010/mpc-auto-upload.git /opt/service-upload/src
+cd /opt/service-upload/src && ./deploy/install.sh
 ```
 
 The script installs ffmpeg and Python, creates `svcupload`, creates the
 directories, installs into a venv at `/opt/service-upload/venv`, and writes
 `/etc/service-upload/config.yaml` from
 [config.example.yaml](config.example.yaml) if none exists. It also installs
-the systemd units, and starts the dashboard. Re-running it is safe; it
-upgrades in place.
+the systemd units, starts the dashboard, and turns on auto-deploy (below).
+Re-running it is safe; it upgrades in place.
 
 Then copy in the four files it asks for:
 
@@ -250,6 +251,56 @@ History is kept in `/var/lib/service-upload/history.db` for
 The pipeline works without it: if the database can't be opened, runs carry on
 and only the dashboard loses that run. Times are shown in the container's
 timezone, so set it to local time (`timedatectl set-timezone America/New_York`).
+
+## Continuous deployment
+
+Push to `main` and the container updates itself, once CI has passed.
+
+```
+push to main ──► GitHub Actions: lint, tests (3.11, 3.13), ShellCheck
+                         │
+container, every 5 min:  ▼
+  service-upload-deploy.timer ──► git fetch ──► all "test*" checks green?
+                                                   │ yes
+       not Sunday 07:00–14:00, no run in progress ◄┘
+                         │
+                         ▼
+     check out the commit ─► deploy/install.sh ─► smoke test ─► deployed
+                                       │ failure
+                                       ▼
+            reinstall the previous commit, skip the bad one until a newer commit lands
+```
+
+It's pull-based: the container polls GitHub over HTTPS. Nothing needs an
+open port, an SSH key or a secret in GitHub, and a self-hosted runner (risky
+on a public repo) isn't needed.
+
+- **Only passing commits deploy.** The gate is every check run whose name
+  starts with `test` ([.github/workflows/test.yml](.github/workflows/test.yml)).
+  Keep new CI jobs named `test (...)` or they won't hold a deploy back.
+- **Never mid-render.** It takes the same lock as a pipeline run, so it waits
+  for a render or upload to finish.
+- **Never during the service.** No deploys Sunday 07:00–14:00 local time.
+- **Rolls back.** If `install.sh` or the smoke test fails, the previous commit
+  is reinstalled and the failed one is skipped until a newer commit arrives.
+- **Visible.** The dashboard's System page shows the installed commit, what
+  auto-deploy is doing (waiting for CI, frozen, deployed, rolled back...) and
+  the last deploy's output. A failed deploy also shows on the Overview.
+
+Settings live in `/etc/service-upload/deploy.env` (branch, freeze window,
+check prefix). The checkout it deploys from is the one you installed from
+(`/opt/service-upload/src`); don't edit files there, or auto-deploy stops
+and says so.
+
+```bash
+journalctl -u service-upload-deploy -e        # what it did
+systemctl start service-upload-deploy         # check now instead of in 5 min
+systemctl disable --now service-upload-deploy.timer   # pause auto-deploy
+cat /var/lib/service-upload/deploy.json       # current deploy state
+```
+
+To deploy by hand instead: `cd /opt/service-upload/src && git pull && ./deploy/install.sh`
+(or install with `AUTO_DEPLOY=0 ./deploy/install.sh` to keep the timer off).
 
 ## Operate
 

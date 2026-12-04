@@ -282,3 +282,51 @@ def test_monday_recording_page(tmp_path):
         assert status == 200 and "no trim" in body
     finally:
         c.close()
+
+
+# --- deploy status ----------------------------------------------------------
+
+
+def write_deploy(h, **data):
+    path = h.cfg.paths.state_file.with_name("deploy.json")
+    path.write_text(json.dumps({"checked_at": 1_800_000_000, **data}))
+    return path
+
+
+def test_build_and_deploy_shown(populated, tmp_path, monkeypatch):
+    build = tmp_path / "build.json"
+    build.write_text(
+        json.dumps({"commit": "a" * 40, "short": "aaaaaaa", "subject": "Fix the thing", "installed_at": 1})
+    )
+    monkeypatch.setattr(web, "BUILD_FILE", build)
+    write_deploy(
+        populated, status="waiting", message="CI hasn't finished for bbbbbbb", commit="a" * 40, target="b" * 40
+    )
+    populated.cfg.paths.state_file.with_name("deploy.log").write_text("=== installing\n<pip output>\n")
+    c = Client(populated.cfg)
+    try:
+        _, body = c.get("/system")
+        assert "aaaaaaa" in body and "Fix the thing" in body
+        assert "CI hasn&#x27;t finished" in body and "Next up" in body
+        assert "&lt;pip output&gt;" in body  # deploy log shown, escaped
+        _, home = c.get("/")
+        assert "/commit/" + "a" * 40 in home  # footer links the running commit
+        assert "Deploy waiting" not in home  # not a problem, so no alert
+    finally:
+        c.close()
+
+
+def test_failed_deploy_alerts_on_overview(client, populated):
+    write_deploy(
+        populated, status="rolled-back", message="abc failed to deploy; rolled back to def", failed_commit="c" * 40
+    )
+    _, body = client.get("/")
+    assert "Deploy rolled-back" in body and "rolled back to def" in body
+    _, body = client.get("/system")
+    assert "Skipped (failed)" in body
+
+
+def test_no_deploy_info_is_fine(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(web, "BUILD_FILE", tmp_path / "missing.json")
+    status, body = client.get("/system")
+    assert status == 200 and "id=deploy" not in body

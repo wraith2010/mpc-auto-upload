@@ -6,6 +6,9 @@
 #
 # Idempotent: safe to re-run for upgrades. It never overwrites an existing
 # config or credentials, and only enables the timer once a token is present.
+# Once installed from a git checkout, service-upload-deploy.timer re-runs it
+# for every commit on main that passes CI (see deploy/auto-deploy.sh).
+# AUTO_DEPLOY=0 leaves that timer off.
 #
 # Override any of these from the environment if your layout differs.
 set -euo pipefail
@@ -15,6 +18,7 @@ VIDEO_ROOT="${VIDEO_ROOT:-/srv/video}"           # the backup=0 data mount
 STATE_DIR="${STATE_DIR:-/var/lib/service-upload}" # rootfs, backed up
 CONFIG_DIR="${CONFIG_DIR:-/etc/service-upload}"
 INSTALL_DIR="${INSTALL_DIR:-/opt/service-upload}"
+AUTO_DEPLOY="${AUTO_DEPLOY:-1}"
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -26,7 +30,7 @@ warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
 log "Installing OS packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q --no-install-recommends ffmpeg python3 python3-venv ca-certificates
+apt-get install -y -q --no-install-recommends ffmpeg python3 python3-venv ca-certificates git
 
 log "Service account: $SERVICE_USER"
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
@@ -39,7 +43,7 @@ if ! mountpoint -q "$VIDEO_ROOT"; then
 fi
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
 install -d -m 0755 "$CONFIG_DIR" "$INSTALL_DIR"
-for d in incoming work done assets; do
+for d in incoming work "done" assets; do
     if ! install -d -m 0775 -o "$SERVICE_USER" -g "$SERVICE_USER" "$VIDEO_ROOT/$d"; then
         warn "could not create/chown $VIDEO_ROOT/$d (on an unprivileged CT, fix ownership from the host with the mapped uid)"
     fi
@@ -50,6 +54,13 @@ log "Python venv in $INSTALL_DIR/venv"
 "$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip
 "$INSTALL_DIR/venv/bin/pip" install -q --upgrade "$REPO_DIR"
 install -m 0644 "$REPO_DIR/README.md" "$INSTALL_DIR/README.md"
+# What's installed, for the dashboard's footer and System page.
+if git -C "$REPO_DIR" rev-parse --verify -q HEAD >/dev/null; then
+    git -C "$REPO_DIR" log -1 --format='%H%n%h%n%s%n%ct' |
+        python3 -c 'import json, sys, time
+c, short, subject, ts = sys.stdin.read().splitlines()[:4]
+print(json.dumps({"commit": c, "short": short, "subject": subject, "committed_at": int(ts), "installed_at": int(time.time())}))'         > "$INSTALL_DIR/build.json"
+fi
 
 log "Config"
 if [[ -f "$CONFIG_DIR/config.yaml" ]]; then
@@ -66,6 +77,10 @@ log "systemd units"
 install -m 0644 "$REPO_DIR/systemd/service-upload.service" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload.timer" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload-web.service" /etc/systemd/system/
+install -m 0644 "$REPO_DIR/systemd/service-upload-deploy.service" /etc/systemd/system/
+install -m 0644 "$REPO_DIR/systemd/service-upload-deploy.timer" /etc/systemd/system/
+install -d -m 0755 "$INSTALL_DIR/bin"
+install -m 0755 "$REPO_DIR/deploy/auto-deploy.sh" "$INSTALL_DIR/bin/auto-deploy"
 for unit in service-upload.service service-upload-web.service; do
     if [[ "$VIDEO_ROOT" != /srv/video || "$STATE_DIR" != /var/lib/service-upload ]]; then
         sed -i -e "s#/srv/video#${VIDEO_ROOT}#g" -e "s#/var/lib/service-upload#${STATE_DIR}#g" \
@@ -92,7 +107,41 @@ else
 fi
 systemctl enable service-upload-web.service
 systemctl restart service-upload-web.service
+
 log "  dashboard: http://$(hostname -I 2>/dev/null | awk '{print $1}'):8086/ (port is dashboard.port in the config)"
+
+log "Continuous deployment"
+if [[ ! -f "$CONFIG_DIR/deploy.env" ]]; then
+    cat > "$CONFIG_DIR/deploy.env" <<EOF
+# Settings for service-upload-deploy (deploy/auto-deploy.sh).
+SRC_DIR=$REPO_DIR
+BRANCH=main
+GITHUB_REPO=wraith2010/mpc-auto-upload
+# Only check runs whose names start with this must pass.
+CHECK_PREFIX=test
+# No deploys on these days between these local times (the service).
+FREEZE_DAYS="Sun"
+FREEZE_FROM=0700
+FREEZE_TO=1400
+SERVICE_USER=$SERVICE_USER
+STATE_DIR=$STATE_DIR
+CONFIG_DIR=$CONFIG_DIR
+INSTALL_DIR=$INSTALL_DIR
+VIDEO_ROOT=$VIDEO_ROOT
+# GITHUB_TOKEN=   # only if the repo becomes private (read-only, checks scope)
+EOF
+    chmod 0600 "$CONFIG_DIR/deploy.env"
+    log "  wrote $CONFIG_DIR/deploy.env"
+fi
+if [[ $AUTO_DEPLOY == 0 ]]; then
+    systemctl disable --now service-upload-deploy.timer 2>/dev/null || true
+    log "  auto-deploy off (AUTO_DEPLOY=0)"
+elif git -C "$REPO_DIR" rev-parse --verify -q HEAD >/dev/null; then
+    systemctl enable --now service-upload-deploy.timer
+    log "  auto-deploy on: commits to main that pass CI install themselves (journalctl -u service-upload-deploy)"
+else
+    warn "$REPO_DIR isn't a git checkout, so auto-deploy stays off"
+fi
 
 missing=()
 for f in "$STATE_DIR/client_secrets.json" "$STATE_DIR/token.json" \

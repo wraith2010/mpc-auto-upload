@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -42,6 +43,25 @@ from .state import StateStore
 log = logging.getLogger("service_upload.web")
 
 SERVICE, TIMER = "service-upload.service", "service-upload.timer"
+DEPLOY_TIMER = "service-upload-deploy.timer"
+REPO_URL = "https://github.com/wraith2010/mpc-auto-upload"
+# Written by deploy/install.sh next to the venv: which commit is installed.
+BUILD_FILE = Path(sys.prefix).parent / "build.json"
+# What auto-deploy did last, by state (see deploy/auto-deploy.sh).
+DEPLOY_CLASS = {
+    "up-to-date": "ok",
+    "deployed": "ok",
+    "waiting": "info",
+    "frozen": "info",
+    "busy": "info",
+    "deploying": "info",
+    "ci-failed": "warn",
+    "blocked": "warn",
+    "rolled-back": "bad",
+    "broken": "bad",
+    "error": "bad",
+}
+DEPLOY_PROBLEMS = {"rolled-back", "broken", "error"}
 MAX_BODY = 16 * 1024
 
 
@@ -143,6 +163,7 @@ def systemd_state() -> dict[str, dict[str, str]]:
                 "show",
                 SERVICE,
                 TIMER,
+                DEPLOY_TIMER,
                 "--timestamp=unix",
                 "-p",
                 "Id",
@@ -169,6 +190,30 @@ def systemd_state() -> dict[str, dict[str, str]]:
         if "Id" in props:
             units[props["Id"]] = props
     return units
+
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def build_info() -> dict:
+    """{commit, short, subject, committed_at, installed_at}, or {} when not installed by install.sh."""
+    return read_json(BUILD_FILE)
+
+
+def deploy_info(cfg: Config) -> dict:
+    """{status, message, checked_at, commit, target, failed_commit, deployed_at}, or {} without auto-deploy."""
+    return read_json(cfg.paths.state_file.with_name("deploy.json"))
+
+
+def commit_link(sha: str | None, short: str | None = None) -> str:
+    if not sha:
+        return "<span class=dim>–</span>"
+    return f'<a href="{e(REPO_URL)}/commit/{e(sha)}" target=_blank rel=noopener><code>{e(short or sha[:7])}</code></a>'
 
 
 def unix_ts(v: str | None) -> float | None:
@@ -722,6 +767,47 @@ class App:
             },
         }
 
+    @staticmethod
+    def build_tag() -> str:
+        b = build_info()
+        return f" · {commit_link(b.get('commit'), b.get('short'))}" if b.get("commit") else ""
+
+    def deploy_section(self) -> str:
+        d = deploy_info(self.cfg)
+        if not d:
+            return ""
+        facts = [
+            ("Status", badge(d.get("status", "?"), DEPLOY_CLASS.get(d.get("status", ""), "muted"))),
+            ("Last check", when(d.get("checked_at"))),
+            ("Running", commit_link(d.get("commit"))),
+            ("Last deployed", when(unix_ts("@" + str(d["deployed_at"])) if d.get("deployed_at") else None)),
+        ]
+        if d.get("target"):
+            facts.append(("Next up", commit_link(d["target"])))
+        if d.get("failed_commit"):
+            facts.append(("Skipped (failed)", commit_link(d["failed_commit"])))
+        out = (
+            "<h2 id=deploy>Deploy</h2><div class=panel style='padding:16px 18px'><dl class=kv>"
+            + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in facts)
+            + f"<dt>Detail</dt><dd>{e(d.get('message'))}</dd></dl></div>"
+        )
+        try:
+            lines = self.cfg.paths.state_file.with_name("deploy.log").read_text(errors="replace").splitlines()[-300:]
+        except OSError:
+            lines = []
+        if lines:
+            out += "<h2>Last deploy log</h2><div class=log>" + "".join(f"<div>{e(x)}</div>" for x in lines) + "</div>"
+        return out
+
+    def deploy_alert(self) -> str:
+        d = deploy_info(self.cfg)
+        if d.get("status") not in DEPLOY_PROBLEMS:
+            return ""
+        return (
+            f"<div class=alert>{icon('alert')}<div><b>Deploy {e(d['status'])}:</b> {e(d.get('message'))}. "
+            'See <a href="/system#deploy">System</a>.</div></div>'
+        )
+
     def page(self, title: str, body: str, active: str = "", status: dict | None = None) -> str:
         status = status or self.status()
         tabs = [
@@ -756,7 +842,7 @@ class App:
             '<form method=post action="/run-now" data-async data-kind=run data-busy="Starting…">'
             f'<button class="primary block" title="Check the folder and process recordings now">'
             f"{icon('play')}Run now</button></form>"
-            f"<div class=build>service-upload {e(__version__)}</div></div></aside>"
+            f"<div class=build>service-upload {e(__version__)}{self.build_tag()}</div></div></aside>"
             f"<div class=main><main>{body}</main></div></div>"
             "<div id=toasts></div>"
             f"<script type=application/json id=status-data>{data}</script>"
@@ -857,6 +943,7 @@ class App:
         body = [
             flash(q),
             head("Overview", "What the uploader is doing, and anything that needs you."),
+            self.deploy_alert(),
             "<div class=stats>",
             *cards,
             "</div>",
@@ -1275,6 +1362,32 @@ class App:
             cards.append(
                 stat("YouTube sign-in", "no token", "run service-upload-authorize", ic="alert", cls="bad", small=True)
             )
+        # --- what's installed, and auto-deploy
+        b, d = build_info(), deploy_info(cfg)
+        if b.get("commit"):
+            cards.append(
+                stat(
+                    "Installed",
+                    commit_link(b["commit"], b.get("short")),
+                    f"{e(b.get('subject'))}<br>installed {when(b.get('installed_at'))}",
+                    ic="upload",
+                    small=True,
+                )
+            )
+        if d.get("status"):
+            dtimer = units.get(DEPLOY_TIMER, {}).get("ActiveState")
+            off = " · <b>timer off</b>" if units and dtimer != "active" else ""
+            cards.append(
+                stat(
+                    "Auto-deploy",
+                    badge(d["status"], DEPLOY_CLASS.get(d["status"], "muted")),
+                    f"{e(d.get('message'))}<br>checked {when(d.get('checked_at'))}{off}",
+                    href="#deploy",
+                    ic="runs",
+                    cls="bad" if d["status"] in DEPLOY_PROBLEMS else "",
+                    small=True,
+                )
+            )
         body.append("<div class=stats>" + "".join(cards) + "</div>")
 
         # --- checks
@@ -1324,7 +1437,7 @@ class App:
             ("Held when recording starts", f"more than {s.max_early_minutes:.0f} min early"),
             ("Pad before detected start", f"{s.audio_pad_seconds:g}s"),
             ("File must be stable for", f"{w.min_age_minutes:g} min, same size on two checks"),
-            ("Held after", f"{w.max_attempts} failures"),
+            ("Held after", f"{w.max_attempts} failures in a row"),
             ("Colour preset", rd.eq),
             ("Loudness", rd.loudnorm),
             ("Output", f"{rd.width}×{rd.height} @ {rd.fps} fps, x264 crf {rd.crf}"),
@@ -1332,6 +1445,7 @@ class App:
             ("Privacy", "unlisted (YouTube keeps it private until the API audit passes)"),
             ("History kept", f"{cfg.dashboard.history_days} days (quiet checks: a week)"),
         ]
+        body.append(self.deploy_section())
         body.append(
             "<h2>Settings</h2><div class=panel style='padding:16px 18px'><dl class=kv>"
             + "".join(f"<dt>{e(k)}</dt><dd>{e(v)}</dd>" for k, v in settings)

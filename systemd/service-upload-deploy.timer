@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for new service-upload commits every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

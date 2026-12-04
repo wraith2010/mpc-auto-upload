@@ -1,0 +1,12 @@
+[Unit]
+Description=Deploy new service-upload commits once CI has passed
+Documentation=file:///opt/service-upload/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Root: it runs install.sh (apt, pip into /opt, systemd units).
+ExecStart=/opt/service-upload/bin/auto-deploy
+TimeoutStartSec=30min
+Nice=5

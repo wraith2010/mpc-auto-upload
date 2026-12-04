@@ -8,7 +8,10 @@ permissions:
   contents: read
 
 jobs:
+  # auto-deploy on the container deploys a commit only when every check whose
+  # name starts with "test" has passed, so keep every job's name starting so.
   test:
+    name: test (${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -26,3 +29,11 @@ jobs:
         run: ruff check . && ruff format --check .
       - name: Test
         run: pytest
+
+  shell:
+    name: test (shell)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck deploy/*.sh
