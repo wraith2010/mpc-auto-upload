@@ -88,22 +88,27 @@ compliance audit**. That audit wants a public homepage, privacy policy and
 terms of service that meet the
 [YouTube API Developer Policies](https://developers.google.com/youtube/terms/developer-policies).
 
-[`site/`](site/) is that site: an explainer homepage plus both legal pages.
+[`site/`](site/) is that site: an explainer homepage plus both legal pages,
+served at <https://wraith2010.github.io/mpc-auto-upload/>. Its details (church
+name, app name, contact address, URL, governing law) are in
+[`site/site.json`](site/site.json). The build refuses to run while any value
+is `TODO`.
 
-1. Fill in every `TODO` in [`site/site.json`](site/site.json): church name,
-   app name (exactly as on the OAuth consent screen), contact email, site
-   URL, governing law and effective date. Set `custom_domain` if you serve
-   it from your own domain. The build refuses to run while any `TODO`
-   remains.
-2. Preview locally: `python site/build.py` writes `site/_site/`. Open
+1. Preview locally: `python site/build.py` writes `site/_site/`. Open
    `index.html`.
-3. Publish: enable **Settings → Pages → Source: GitHub Actions**, then push.
+2. Publish: enable **Settings → Pages → Source: GitHub Actions**, then push.
    [`pages.yml`](.github/workflows/pages.yml) builds and deploys it.
-4. Verify the domain in **Google Search Console**, add it under
-   **Authorized domains** on the OAuth consent screen, and set the homepage,
-   privacy policy and terms URLs there.
-5. Submit the
-   [YouTube API Services Audit and Quota Extension Form](https://support.google.com/youtube/contact/yt_api_form).
+3. Set up the dedicated Google Cloud project as described in
+   [Install → step 1](#1-google-cloud-project-and-credentials-once-on-a-desktop).
+   The app name, URLs and scope there have to match the site exactly.
+4. Submit the
+   [YouTube API Services Audit and Quota Extension Form](https://support.google.com/youtube/contact/yt_api_form)
+   for **that** project.
+
+The audit covers everything a project does with YouTube. That's why the
+uploader has a project of its own, with one scope, instead of sharing the
+church's general automation project (which is branded for n8n and requests
+the full `youtube` scope).
 
 Until the audit passes, `PRIVACY_STATUS` in
 [`upload.py`](src/service_upload/upload.py) stays `unlisted`, and YouTube
@@ -135,19 +140,44 @@ Deployment target: an unprivileged Proxmox LXC (Debian 13), service account
 [docs/lxc-spec.md](docs/lxc-spec.md) for the container settings and why
 `cpuunits 50` and `backup=0` matter.
 
-### 1. Get YouTube credentials (once, on a desktop)
+### 1. Google Cloud project and credentials (once, on a desktop)
 
-1. In Google Cloud Console, create a project, enable **YouTube Data API v3**,
-   and create an **OAuth client ID** of type *Desktop app*. Download it as
+Use a **separate Google Cloud project just for this uploader**. Don't reuse
+"MPC Automation": a project has one consent screen and one audit. That
+project is branded "n8n", points at another site and asks for broader
+YouTube access than this tool needs.
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), create a new
+   project (for example "MPC Service Uploader") and enable
+   **YouTube Data API v3** in it.
+2. **Google Auth Platform → Branding**, filled in to match the site exactly:
+
+   | Field | Value |
+   |---|---|
+   | App name | `MPC Service Uploader` |
+   | User support email | `marplepresbyteriandigital@gmail.com` |
+   | Application home page | `https://wraith2010.github.io/mpc-auto-upload/` |
+   | Privacy policy link | `https://wraith2010.github.io/mpc-auto-upload/privacy.html` |
+   | Terms of service link | `https://wraith2010.github.io/mpc-auto-upload/terms.html` |
+   | Authorized domain | `wraith2010.github.io` (verify it in Google Search Console first) |
+
+3. **Data Access**: add **only** `https://www.googleapis.com/auth/youtube.upload`.
+   The privacy policy says the tool uses this scope and nothing else; any
+   other scope contradicts it in front of reviewers.
+4. **Audience**: User type *External*, then **Publish app** so the status is
+   *In production*. In *Testing*, Google expires refresh tokens after 7 days
+   and the weekly upload would stop. An unverified production app shows a
+   warning on the sign-in screen; that's expected, and you only see it once.
+5. **Clients → Create client**, type *Desktop app*. Download it as
    `client_secrets.json`.
-2. On a desktop with a browser:
+6. On a desktop with a browser:
    ```bash
    python -m venv .venv && . .venv/bin/activate
    pip install .
    service-upload-authorize --client-secrets client_secrets.json --token token.json
    ```
    Sign in as the **church's YouTube account** and grant upload access.
-3. You now have `token.json`. It holds a live refresh token, so treat it like
+7. You now have `token.json`. It holds a live refresh token, so treat it like
    a password. Both files are in `.gitignore`. Never commit them.
 
 ### 2. Install on the container
