@@ -219,9 +219,21 @@ timer and runs `service-upload check`.
 
 ### 3. Point OBS at the folder
 
-OBS must record to `/srv/video/incoming`, either directly or through a share
-or sync job, with its default filename format (`%CCYY-%MM-%DD %hh-%mm-%ss`)
-and the `.mp4` container.
+OBS records to the NAS share `//192.168.1.200/mpcstream`, with its default
+filename format (`%CCYY-%MM-%DD %hh-%mm-%ss`) and the `.mp4` container. The
+Proxmox host mounts the share at `/mnt/nas/mpcstream` and passes it into the
+container as `/mnt/mpcstream`, which is where the app looks for recordings
+(`paths.watch_dir`):
+
+```bash
+# on the Proxmox host (use the next free mpN), then restart the CT
+pct set 111 -mp1 /mnt/nas/mpcstream,mp=/mnt/mpcstream,backup=0
+```
+
+The service account moves each finished recording out of the share, so it
+needs read, write and delete there. In an unprivileged CT, container uid `U`
+is host uid `100000+U`: mount the share on the host with
+`uid=100000+<svcupload uid>,gid=100000+<svcupload gid>,file_mode=0664,dir_mode=0775`.
 
 ## Dashboard
 

@@ -14,7 +14,8 @@
 set -euo pipefail
 
 SERVICE_USER="${SERVICE_USER:-svcupload}"
-VIDEO_ROOT="${VIDEO_ROOT:-/srv/video}"           # the backup=0 data mount
+VIDEO_ROOT="${VIDEO_ROOT:-/srv/video}"           # the backup=0 data mount (work, done, assets)
+WATCH_DIR="${WATCH_DIR:-/mnt/mpcstream}"         # the NAS share OBS records to, bind-mounted into the CT
 STATE_DIR="${STATE_DIR:-/var/lib/service-upload}" # rootfs, backed up
 CONFIG_DIR="${CONFIG_DIR:-/etc/service-upload}"
 INSTALL_DIR="${INSTALL_DIR:-/opt/service-upload}"
@@ -43,11 +44,18 @@ if ! mountpoint -q "$VIDEO_ROOT"; then
 fi
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
 install -d -m 0755 "$CONFIG_DIR" "$INSTALL_DIR"
-for d in incoming work "done" assets; do
+for d in work "done" assets; do
     if ! install -d -m 0775 -o "$SERVICE_USER" -g "$SERVICE_USER" "$VIDEO_ROOT/$d"; then
         warn "could not create/chown $VIDEO_ROOT/$d (on an unprivileged CT, fix ownership from the host with the mapped uid)"
     fi
 done
+
+if [[ ! -d "$WATCH_DIR" ]]; then
+    warn "$WATCH_DIR doesn't exist. It should be the NAS share, bind-mounted from the host:"
+    warn "  pct set <ctid> -mpN /mnt/nas/mpcstream,mp=$WATCH_DIR,backup=0   (then restart the CT)"
+elif ! mountpoint -q "$WATCH_DIR"; then
+    warn "$WATCH_DIR is a plain folder, not the NAS share bind-mounted from the host"
+fi
 
 log "Python venv in $INSTALL_DIR/venv"
 [[ -x "$INSTALL_DIR/venv/bin/python" ]] || python3 -m venv "$INSTALL_DIR/venv"
@@ -65,8 +73,19 @@ fi
 log "Config"
 if [[ -f "$CONFIG_DIR/config.yaml" ]]; then
     log "  keeping existing $CONFIG_DIR/config.yaml"
+    old_watch="$VIDEO_ROOT/incoming"
+    if grep -qE "^  watch_dir: ${old_watch}( |$)" "$CONFIG_DIR/config.yaml"; then
+        if mountpoint -q "$WATCH_DIR"; then
+            cp -p "$CONFIG_DIR/config.yaml" "$CONFIG_DIR/config.yaml.bak-$(date +%Y%m%d-%H%M%S)"
+            sed -i "s#^  watch_dir: ${old_watch}#  watch_dir: ${WATCH_DIR}#" "$CONFIG_DIR/config.yaml"
+            log "  watch_dir moved from $old_watch to $WATCH_DIR (backup kept next to the config)"
+        else
+            warn "config still watches $old_watch; mount the NAS share at $WATCH_DIR and re-run to switch"
+        fi
+    fi
 else
-    sed -e "s#/PATH/TO/video#${VIDEO_ROOT}#g" \
+    sed -e "s#/PATH/TO/incoming#${WATCH_DIR}#g" \
+        -e "s#/PATH/TO/video#${VIDEO_ROOT}#g" \
         -e "s#/PATH/TO/state#${STATE_DIR}#g" \
         "$REPO_DIR/config.example.yaml" > "$CONFIG_DIR/config.yaml"
     chmod 0644 "$CONFIG_DIR/config.yaml"
@@ -82,8 +101,10 @@ install -m 0644 "$REPO_DIR/systemd/service-upload-deploy.timer" /etc/systemd/sys
 install -d -m 0755 "$INSTALL_DIR/bin"
 install -m 0755 "$REPO_DIR/deploy/auto-deploy.sh" "$INSTALL_DIR/bin/auto-deploy"
 for unit in service-upload.service service-upload-web.service; do
-    if [[ "$VIDEO_ROOT" != /srv/video || "$STATE_DIR" != /var/lib/service-upload ]]; then
+    if [[ "$VIDEO_ROOT" != /srv/video || "$STATE_DIR" != /var/lib/service-upload ||
+          "$WATCH_DIR" != /mnt/mpcstream ]]; then
         sed -i -e "s#/srv/video#${VIDEO_ROOT}#g" -e "s#/var/lib/service-upload#${STATE_DIR}#g" \
+            -e "s#/mnt/mpcstream#${WATCH_DIR}#g" \
             "/etc/systemd/system/$unit"
     fi
     if [[ "$SERVICE_USER" != svcupload ]]; then
@@ -128,6 +149,7 @@ STATE_DIR=$STATE_DIR
 CONFIG_DIR=$CONFIG_DIR
 INSTALL_DIR=$INSTALL_DIR
 VIDEO_ROOT=$VIDEO_ROOT
+WATCH_DIR=$WATCH_DIR
 # GITHUB_TOKEN=   # only if the repo becomes private (read-only, checks scope)
 EOF
     chmod 0600 "$CONFIG_DIR/deploy.env"

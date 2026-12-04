@@ -26,7 +26,7 @@ def test_example_config_loads_with_expected_defaults():
 
 def test_example_config_has_no_real_paths():
     text = EXAMPLE.read_text(encoding="utf-8")
-    for real in ("/srv/video", "/var/lib/service-upload", "svcupload"):
+    for real in ("/srv/video", "/mnt/mpcstream", "/var/lib/service-upload", "svcupload"):
         assert real not in text
 
 

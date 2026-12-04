@@ -8,7 +8,7 @@
 # built-in defaults, shown here so they're easy to find and change.
 
 paths:
-  watch_dir: /PATH/TO/video/incoming          # where OBS recordings land
+  watch_dir: /PATH/TO/incoming                # where OBS recordings land (the NAS share)
   work_dir: /PATH/TO/video/work               # scratch renders (large; keep out of backups)
   done_dir: /PATH/TO/video/done               # originals move here after upload
   intro_clip: /PATH/TO/video/assets/intro.mp4 # branded intro (must have an audio track)

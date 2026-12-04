@@ -3,8 +3,8 @@ Description=Process and upload service recordings (unlisted)
 Documentation=file:///opt/service-upload/README.md
 After=network-online.target local-fs.target
 Wants=network-online.target
-# The data mount must be present; never process an empty mountpoint.
-RequiresMountsFor=/srv/video
+# The data mount and the NAS share must be present; never process an empty mountpoint.
+RequiresMountsFor=/srv/video /mnt/mpcstream
 
 [Service]
 Type=oneshot
@@ -23,7 +23,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/srv/video /var/lib/service-upload
+# /mnt/mpcstream: finished recordings are moved out of the watch folder.
+ReadWritePaths=/srv/video /mnt/mpcstream /var/lib/service-upload
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
