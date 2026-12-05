@@ -25,6 +25,24 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
 
+# A dead network mount (the NAS share, or the data mount) makes anything that
+# touches it block, so probe with a time limit. Prints ok, missing or hung.
+PROBE_SECONDS="${PROBE_SECONDS:-15}"
+probe() {
+    local rc=0
+    timeout -k 5 "$PROBE_SECONDS" stat -t -- "$1" >/dev/null 2>&1 || rc=$?
+    case $rc in
+        0) echo ok ;;
+        124 | 137) echo hung ;;
+        *) echo missing ;;
+    esac
+}
+is_mount() { timeout -k 5 "$PROBE_SECONDS" mountpoint -q -- "$1" 2>/dev/null; }
+hung_help() {
+    warn "$1 isn't responding after ${PROBE_SECONDS}s: the network share behind it has probably dropped."
+    warn "  on the Proxmox host: timeout 5 ls $2 || { umount -l $2; mount $2; }   then: pct reboot <ctid>"
+}
+
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 [[ -f "$REPO_DIR/pyproject.toml" ]] || { echo "can't find repo at $REPO_DIR" >&2; exit 1; }
 
@@ -39,23 +57,40 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
 fi
 
 log "Directories"
-if ! mountpoint -q "$VIDEO_ROOT"; then
-    warn "$VIDEO_ROOT is not a mountpoint. It should be the backup=0 data mount (see docs/lxc-spec.md)."
-fi
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$STATE_DIR"
 install -d -m 0755 "$CONFIG_DIR" "$INSTALL_DIR"
-for d in work assets; do
-    if ! install -d -m 0775 -o "$SERVICE_USER" -g "$SERVICE_USER" "$VIDEO_ROOT/$d"; then
-        warn "could not create/chown $VIDEO_ROOT/$d (on an unprivileged CT, fix ownership from the host with the mapped uid)"
-    fi
-done
 
-if [[ ! -d "$WATCH_DIR" ]]; then
-    warn "$WATCH_DIR doesn't exist. It should be the NAS share, bind-mounted from the host:"
-    warn "  pct set <ctid> -mpN /mnt/nas/mpcstream,mp=$WATCH_DIR,backup=0,ro=1   (then restart the CT)"
-elif ! mountpoint -q "$WATCH_DIR"; then
-    warn "$WATCH_DIR is a plain folder, not the NAS share bind-mounted from the host"
+video_state="$(probe "$VIDEO_ROOT")"
+if [[ $video_state == hung ]]; then
+    hung_help "$VIDEO_ROOT" "<the host path behind $VIDEO_ROOT>"
+    warn "skipping $VIDEO_ROOT/work and $VIDEO_ROOT/assets; re-run once it responds"
+else
+    if ! is_mount "$VIDEO_ROOT"; then
+        warn "$VIDEO_ROOT is not a mountpoint. It should be the backup=0 data mount (see docs/lxc-spec.md)."
+    fi
+    for d in work assets; do
+        if ! timeout -k 5 "$PROBE_SECONDS" install -d -m 0775 -o "$SERVICE_USER" -g "$SERVICE_USER" "$VIDEO_ROOT/$d"; then
+            warn "could not create/chown $VIDEO_ROOT/$d (on an unprivileged CT, fix ownership from the host with the mapped uid)"
+        fi
+    done
 fi
+
+log "NAS share: $WATCH_DIR"
+watch_state="$(probe "$WATCH_DIR")"
+case $watch_state in
+    hung) hung_help "$WATCH_DIR" /mnt/nas/mpcstream ;;
+    missing)
+        warn "$WATCH_DIR doesn't exist. It should be the NAS share, bind-mounted from the host:"
+        warn "  pct set <ctid> -mpN /mnt/nas/mpcstream,mp=$WATCH_DIR,backup=0,ro=1   (then restart the CT)"
+        ;;
+    ok)
+        if is_mount "$WATCH_DIR"; then
+            log "  mounted and responding"
+        else
+            warn "$WATCH_DIR is a plain folder, not the NAS share bind-mounted from the host"
+        fi
+        ;;
+esac
 
 log "Python venv in $INSTALL_DIR/venv"
 [[ -x "$INSTALL_DIR/venv/bin/python" ]] || python3 -m venv "$INSTALL_DIR/venv"
@@ -75,7 +110,7 @@ if [[ -f "$CONFIG_DIR/config.yaml" ]]; then
     log "  keeping existing $CONFIG_DIR/config.yaml"
     old_watch="$VIDEO_ROOT/incoming"
     if grep -qE "^  watch_dir: ${old_watch}( |$)" "$CONFIG_DIR/config.yaml"; then
-        if mountpoint -q "$WATCH_DIR"; then
+        if [[ $watch_state == ok ]] && is_mount "$WATCH_DIR"; then
             cp -p "$CONFIG_DIR/config.yaml" "$CONFIG_DIR/config.yaml.bak-$(date +%Y%m%d-%H%M%S)"
             sed -i "s#^  watch_dir: ${old_watch}#  watch_dir: ${WATCH_DIR}#" "$CONFIG_DIR/config.yaml"
             log "  watch_dir moved from $old_watch to $WATCH_DIR (backup kept next to the config)"
@@ -166,10 +201,14 @@ else
 fi
 
 missing=()
-for f in "$STATE_DIR/client_secrets.json" "$STATE_DIR/token.json" \
-         "$VIDEO_ROOT/assets/intro.mp4"; do
+for f in "$STATE_DIR/client_secrets.json" "$STATE_DIR/token.json"; do
     [[ -f "$f" ]] || missing+=("$f")
 done
+if [[ $video_state == hung ]]; then
+    missing+=("$VIDEO_ROOT/assets/intro.mp4 (couldn't check: $VIDEO_ROOT isn't responding)")
+elif [[ $(probe "$VIDEO_ROOT/assets/intro.mp4") != ok ]]; then
+    missing+=("$VIDEO_ROOT/assets/intro.mp4")
+fi
 for f in "$STATE_DIR/client_secrets.json" "$STATE_DIR/token.json"; do
     if [[ -f "$f" ]]; then chown "$SERVICE_USER:$SERVICE_USER" "$f"; chmod 0600 "$f"; fi
 done
@@ -184,5 +223,9 @@ else
 fi
 
 log "Self-check"
-runuser -u "$SERVICE_USER" -- env SERVICE_UPLOAD_CONFIG="$CONFIG_DIR/config.yaml" \
-    "$INSTALL_DIR/venv/bin/service-upload" check || warn "check reported problems (see above)"
+if [[ $video_state == hung || $watch_state == hung ]]; then
+    warn "skipped: it would hang on the share that isn't responding (see above)"
+else
+    timeout -k 5 120 runuser -u "$SERVICE_USER" -- env SERVICE_UPLOAD_CONFIG="$CONFIG_DIR/config.yaml" \
+        "$INSTALL_DIR/venv/bin/service-upload" check || warn "check reported problems (see above)"
+fi
