@@ -483,8 +483,22 @@ tr.ignored td{opacity:.6}
 .zero{color:var(--dim)}
 .path{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;word-break:break-all}
 .dim{color:var(--dim)}.muted{color:var(--muted)}
-form.upl{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-form.upl input[type=file]{font:inherit;font-size:12.5px;max-width:230px;color:var(--muted)}
+.files{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+.fc{display:flex;flex-direction:column;gap:6px;background:var(--surface);border:1px solid var(--line);
+border-radius:var(--radius);box-shadow:var(--shadow);padding:16px 18px}
+.fc.missing{border-color:color-mix(in srgb,var(--bad) 45%,var(--line))}
+.fc-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.fc-top b{font-size:15px}
+.fc .what{color:var(--muted);font-size:13px}
+.fc .path{color:var(--dim);font-size:11.5px}
+.fc-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:auto;padding-top:10px;
+border-top:1px solid var(--line)}
+.fc-foot .meta{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.fc form{margin:0}
+.fc label.btn{cursor:pointer;position:relative}
+.fc label.btn input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;font-size:0}
+.fc label.btn:focus-within{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 35%,transparent)}
+.fc label.btn.busy{pointer-events:none;opacity:.75}
 .note{color:var(--muted);font-size:13px;margin-top:2px}
 .fname{font-weight:600;word-break:break-all}
 a.fname{color:var(--text)}
@@ -669,18 +683,18 @@ document.addEventListener('submit',async ev=>{
 });
 
 // --- uploading the files the uploader needs
-document.addEventListener('submit',ev=>{
- const f=ev.target;if(!f.matches('form[data-upload]'))return;
- ev.preventDefault();
- const file=$('input[type=file]',f).files[0],btn=$('button',f);
- if(!file){toast('bad','Choose a file first.');return;}
- if(file.size>+f.dataset.max){toast('bad',`${file.name} is too large for ${f.dataset.label}.`);return;}
- const label=btn.innerHTML;btn.disabled=true;btn.innerHTML='<span class="spin"></span>Uploading…';progress(true);
- const done=r=>{progress(false);btn.disabled=false;btn.innerHTML=label;
+document.addEventListener('submit',ev=>{if(ev.target.matches('form[data-upload]'))ev.preventDefault();});
+document.addEventListener('change',ev=>{
+ const inp=ev.target,f=inp.closest&&inp.closest('form[data-upload]');if(!f)return;
+ const file=inp.files[0];if(!file)return;
+ const lbl=$('label',f),t=$('.t',lbl),label=t.innerHTML,reset=()=>{inp.value='';};
+ if(file.size>+f.dataset.max){toast('bad',`${file.name} is too large for ${f.dataset.label}.`);reset();return;}
+ lbl.classList.add('busy');inp.disabled=true;t.innerHTML='<span class="spin"></span>Uploading…';progress(true);
+ const done=r=>{progress(false);lbl.classList.remove('busy');inp.disabled=false;t.innerHTML=label;reset();
   if(r.err){toast('bad',r.err);return;}toast('ok',r.msg);setTimeout(()=>location.reload(),1200);};
  const x=new XMLHttpRequest();x.open('POST',f.getAttribute('action'));
  x.setRequestHeader('Accept','application/json');x.setRequestHeader('Content-Type','application/octet-stream');
- x.upload.onprogress=e=>{if(e.lengthComputable)btn.innerHTML=`<span class="spin"></span>${Math.round(e.loaded/e.total*100)}%`;};
+ x.upload.onprogress=e=>{if(e.lengthComputable)t.innerHTML=`<span class="spin"></span>${Math.round(e.loaded/e.total*100)}%`;};
  x.onload=()=>{let r;try{r=JSON.parse(x.responseText);}catch(e){r={err:x.status===401?'Your login expired: reload the page.':`The dashboard answered ${x.status}: ${x.responseText.slice(0,200)}`};}done(r);};
  x.onerror=()=>done({err:'The upload failed: the connection was closed.'});
  x.send(file);
@@ -1515,29 +1529,30 @@ class App:
                 "off.</b> Turn it on in the container: <span class=path>systemctl enable --now service-upload.timer"
                 "</span> (or re-run <span class=path>deploy/install.sh</span>).</div></div>"
             )
-        out.append(
-            "<div class='panel scroll'><table><thead><tr><th>File</th><th>Where</th><th>Status</th>"
-            "<th>Replace</th></tr></thead><tbody>"
-        )
+        out.append("<div class=files>")
         for r in rows:
             if r["present"]:
-                st = f"{badge('present', 'ok')} <span class=muted>{size(r['size'])}, {when(r['mtime'])}</span>"
+                st, meta = badge("present", "ok"), f"{size(r['size'])} · {when(r['mtime'])}"
             else:
-                st = badge("missing", "bad")
+                st, meta = badge("missing", "bad"), "not uploaded yet"
             if self.password:
+                verb = "Replace…" if r["present"] else "Upload…"
                 act = (
-                    f"<form class=upl method=post action='/upload/{r['key']}' data-upload "
+                    f"<form method=post action='/upload/{r['key']}' data-upload "
                     f"data-max={r['max_bytes']} data-label='{e(r['label'])}'>"
-                    f"<input type=file accept='{e(r['accept'])}' aria-label='{e(r['label'])}'>"
-                    f"<button type=submit>{icon('upload')}Upload</button></form>"
+                    f"<label class=btn>{icon('upload')}<span class=t>{verb}</span>"
+                    f"<input type=file accept='{e(r['accept'])}' aria-label='Upload {e(r['label'])}'></label></form>"
                 )
             else:
-                act = "<span class=dim>needs a dashboard password</span>"
+                act = "<span class=dim>needs a password</span>"
             out.append(
-                f"<tr><td><b>{e(r['label'])}</b><div class=muted>{e(r['what'])}</div></td>"
-                f"<td class=path>{e(r['path'].as_posix())}</td><td>{st}</td><td>{act}</td></tr>"
+                f"<div class='fc{'' if r['present'] else ' missing'}'>"
+                f"<div class=fc-top><b>{e(r['label'])}</b>{st}</div>"
+                f"<div class=what>{e(r['what'])}</div>"
+                f"<div class=path>{e(r['path'].as_posix())}</div>"
+                f"<div class=fc-foot><span class=meta>{meta}</span>{act}</div></div>"
             )
-        out.append("</tbody></table></div>")
+        out.append("</div>")
         return "".join(out)
 
     def upload_action(self, key: str, src, length: int) -> tuple[str, str]:
