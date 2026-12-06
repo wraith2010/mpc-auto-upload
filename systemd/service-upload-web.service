@@ -15,13 +15,14 @@ ExecStart=/opt/service-upload/venv/bin/service-upload web
 Restart=on-failure
 RestartSec=5
 
-# Hardening. It only reads the video folders; releasing a held recording
-# writes state.json and history.db, which live in the state directory.
+# Hardening. It only reads the recordings. Releasing a held recording writes
+# state.json and history.db, and uploading client_secrets.json/token.json writes
+# them, all in the state directory; uploading intro.mp4 writes the assets folder.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/var/lib/service-upload
+ReadWritePaths=/var/lib/service-upload -/srv/video/assets
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes

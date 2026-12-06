@@ -33,6 +33,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from . import __version__
+from . import files as files_mod
 from .checks import health_checks
 from .config import Config
 from .decision import FILENAME_RE, plan_recording
@@ -482,6 +483,8 @@ tr.ignored td{opacity:.6}
 .zero{color:var(--dim)}
 .path{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;word-break:break-all}
 .dim{color:var(--dim)}.muted{color:var(--muted)}
+form.upl{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+form.upl input[type=file]{font:inherit;font-size:12.5px;max-width:230px;color:var(--muted)}
 .note{color:var(--muted);font-size:13px;margin-top:2px}
 .fname{font-weight:600;word-break:break-all}
 a.fname{color:var(--text)}
@@ -663,6 +666,24 @@ document.addEventListener('submit',async ev=>{
   fast=40;clearTimeout(timer);timer=setTimeout(poll,1500);}
  else if(f.dataset.reload!==undefined){toast('ok',r.msg);setTimeout(()=>location.reload(),900);}
  else{toast('ok',r.msg);btn.innerHTML=label;btns.forEach(b=>b.disabled=false);}
+});
+
+// --- uploading the files the uploader needs
+document.addEventListener('submit',ev=>{
+ const f=ev.target;if(!f.matches('form[data-upload]'))return;
+ ev.preventDefault();
+ const file=$('input[type=file]',f).files[0],btn=$('button',f);
+ if(!file){toast('bad','Choose a file first.');return;}
+ if(file.size>+f.dataset.max){toast('bad',`${file.name} is too large for ${f.dataset.label}.`);return;}
+ const label=btn.innerHTML;btn.disabled=true;btn.innerHTML='<span class="spin"></span>Uploading…';progress(true);
+ const done=r=>{progress(false);btn.disabled=false;btn.innerHTML=label;
+  if(r.err){toast('bad',r.err);return;}toast('ok',r.msg);setTimeout(()=>location.reload(),1200);};
+ const x=new XMLHttpRequest();x.open('POST',f.getAttribute('action'));
+ x.setRequestHeader('Accept','application/json');x.setRequestHeader('Content-Type','application/octet-stream');
+ x.upload.onprogress=e=>{if(e.lengthComputable)btn.innerHTML=`<span class="spin"></span>${Math.round(e.loaded/e.total*100)}%`;};
+ x.onload=()=>{let r;try{r=JSON.parse(x.responseText);}catch(e){r={err:x.status===401?'Your login expired: reload the page.':`The dashboard answered ${x.status}: ${x.responseText.slice(0,200)}`};}done(r);};
+ x.onerror=()=>done({err:'The upload failed: the connection was closed.'});
+ x.send(file);
 });
 
 function removeItem(el){el.style.maxHeight=el.scrollHeight+'px';requestAnimationFrame(()=>{el.classList.add('gone');});
@@ -1373,7 +1394,15 @@ class App:
             )
         else:
             cards.append(
-                stat("YouTube sign-in", "no token", "run service-upload-authorize", ic="alert", cls="bad", small=True)
+                stat(
+                    "YouTube sign-in",
+                    "no token",
+                    "upload token.json below",
+                    href="#files",
+                    ic="alert",
+                    cls="bad",
+                    small=True,
+                )
             )
         # --- what's installed, and auto-deploy
         b, d = build_info(), deploy_info(cfg)
@@ -1402,6 +1431,7 @@ class App:
                 )
             )
         body.append("<div class=stats>" + "".join(cards) + "</div>")
+        body.append(self.files_section(units))
 
         # --- checks
         body.append(
@@ -1468,6 +1498,59 @@ class App:
             + "</dl></div>"
         )
         return self.page("System", "".join(body), "/system")
+
+    def files_section(self, units: dict) -> str:
+        rows = files_mod.status(self.cfg)
+        out = ["<h2 id=files>Files the uploader needs</h2>"]
+        if not self.password:
+            out.append(
+                f"<div class='alert warn'>{icon('alert')}<div><b>Uploading here is off</b> until the dashboard has a "
+                "password, since these files control what gets published. Put <span class=path>WEB_PASSWORD=…</span> "
+                "in <span class=path>/etc/service-upload/env</span>, then "
+                "<span class=path>systemctl restart service-upload-web</span>.</div></div>"
+            )
+        elif all(r["present"] for r in rows) and units and units.get(TIMER, {}).get("ActiveState") != "active":
+            out.append(
+                f"<div class='alert warn'>{icon('alert')}<div><b>All three are in place, but the weekly timer is "
+                "off.</b> Turn it on in the container: <span class=path>systemctl enable --now service-upload.timer"
+                "</span> (or re-run <span class=path>deploy/install.sh</span>).</div></div>"
+            )
+        out.append(
+            "<div class='panel scroll'><table><thead><tr><th>File</th><th>Where</th><th>Status</th>"
+            "<th>Replace</th></tr></thead><tbody>"
+        )
+        for r in rows:
+            if r["present"]:
+                st = f"{badge('present', 'ok')} <span class=muted>{size(r['size'])}, {when(r['mtime'])}</span>"
+            else:
+                st = badge("missing", "bad")
+            if self.password:
+                act = (
+                    f"<form class=upl method=post action='/upload/{r['key']}' data-upload "
+                    f"data-max={r['max_bytes']} data-label='{e(r['label'])}'>"
+                    f"<input type=file accept='{e(r['accept'])}' aria-label='{e(r['label'])}'>"
+                    f"<button type=submit>{icon('upload')}Upload</button></form>"
+                )
+            else:
+                act = "<span class=dim>needs a dashboard password</span>"
+            out.append(
+                f"<tr><td><b>{e(r['label'])}</b><div class=muted>{e(r['what'])}</div></td>"
+                f"<td class=path>{e(r['path'].as_posix())}</td><td>{st}</td><td>{act}</td></tr>"
+            )
+        out.append("</tbody></table></div>")
+        return "".join(out)
+
+    def upload_action(self, key: str, src, length: int) -> tuple[str, str]:
+        n = files_mod.NEEDED[key]
+        try:
+            summary = files_mod.save_upload(self.cfg, key, src, length)
+        except files_mod.UploadError as ex:
+            return "", f"{n.label} not saved: {ex}"
+        except OSError as ex:
+            log.exception("saving %s", n.label)
+            return "", f"{n.label} not saved: {ex.strerror or ex}"
+        log.info("%s replaced from the dashboard (%s)", n.label, summary)
+        return f"Saved {n.label} ({summary}).", ""
 
     # -------------------------------------------------------------- actions
     def release_action(self, form: dict[str, str]) -> tuple[str, str]:
@@ -1636,11 +1719,35 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("error serving %s", self.path)
             self._send(500, "Something went wrong; see journalctl -u service-upload-web.", "text/plain")
 
+    def _upload(self, key: str, length: int) -> None:
+        # Refuse before reading: the body can be large. The connection is closed after.
+        self.close_connection = True
+        n = files_mod.NEEDED.get(key)
+        if n is None:
+            return self._send(404, "Not found", "text/plain")
+        if not self._guard():
+            return
+        if not self._same_origin():
+            return self._send(403, "Cross-site request refused", "text/plain")
+        if not self.app.password:
+            return self._json({"ok": False, "msg": "", "err": "Set a dashboard password (WEB_PASSWORD) first."}, 403)
+        if not 0 < length <= n.max_bytes:
+            return self._json({"ok": False, "msg": "", "err": f"{n.label}: wrong size ({length} bytes)."}, 413)
+        try:
+            msg, err = self.app.upload_action(key, self.rfile, length)
+        except Exception as ex:
+            log.exception("error handling %s", self.path)
+            msg, err = "", f"Unexpected error: {ex}"
+        self._json({"ok": not err, "msg": msg, "err": err}, 200)
+
     def do_POST(self) -> None:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
+        path, _ = self._query()
+        if path.startswith("/upload/"):
+            return self._upload(path[len("/upload/") :], length)
         if not 0 <= length <= MAX_BODY:
             self.close_connection = True
             return self._send(413, "Too large", "text/plain")

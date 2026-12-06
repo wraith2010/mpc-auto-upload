@@ -213,7 +213,9 @@ directories, installs into a venv at `/opt/service-upload/venv`, and writes
 the systemd units, starts the dashboard, and turns on auto-deploy (below).
 Re-running it is safe; it upgrades in place.
 
-Then copy in the three files it asks for:
+Then put in the three files it asks for, either by uploading them on the
+dashboard's **System** page (once it has a password; see below) or by copying
+them in:
 
 ```
 /var/lib/service-upload/client_secrets.json   (mode 600, owner svcupload)
@@ -255,7 +257,7 @@ to the host mount.
 | Recordings | Every recording and its stage; open one for its trim, detection result, YouTube link and full history |
 | Runs | Every timer run that did something, with counts; open one for its events and log |
 | Logs | The last 500 log lines across runs, or only warnings and errors |
-| System | Timer and service state, disk space, YouTube sign-in, the same checks as `service-upload check`, settings |
+| System | Timer and service state, disk space, YouTube sign-in, upload `client_secrets.json`/`token.json`/`intro.mp4`, the same checks as `service-upload check`, settings |
 
 **Run now** in the sidebar starts `service-upload.service` straight away
 instead of waiting up to 15 minutes. That relies on the polkit rule in
@@ -273,6 +275,14 @@ WEB_PASSWORD=something-long
 then `systemctl restart service-upload-web`. The browser asks for a
 username and password; any username works. The dashboard has no TLS, so keep it
 on the church LAN or behind a VPN and don't forward the port.
+
+**Uploading the files.** With a password set, the System page can replace
+`client_secrets.json`, `token.json` and `intro.mp4`. Each upload is checked
+before it replaces anything: the JSON files must be the right kind (a token
+sent as `client_secrets.json` is refused), and the intro must be a video
+ffprobe can read, under 10 minutes. The file it replaces is kept next to it as
+`<name>.prev`. Without a password, uploading is off, because these files decide
+what gets published to the channel.
 
 History is kept in `/var/lib/service-upload/history.db` for
 `dashboard.history_days` (365). Runs that found nothing are kept for 7 days.

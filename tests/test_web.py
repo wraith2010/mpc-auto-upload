@@ -352,3 +352,66 @@ def test_skipped_backlog_shown_and_releasable(tmp_path):
         assert StateStore(h.cfg.paths.state_file).get(SUNDAY)["stage"] == "seen"
     finally:
         c.close()
+
+
+# --- uploading the files the uploader needs ----------------------------------
+
+
+def upload(c, key, data: bytes, auth="s3cret", origin=True):
+    req = urllib.request.Request(c.base + f"/upload/{key}", data=data, method="POST")
+    req.add_header("Accept", "application/json")
+    req.add_header("Content-Type", "application/octet-stream")
+    req.add_header("Origin", c.base if origin else "https://evil.example")
+    if auth:
+        req.add_header("Authorization", "Basic " + base64.b64encode(f"x:{auth}".encode()).decode())
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as ex:
+        return ex.code, ex.read().decode()
+
+
+TOKEN = json.dumps({"refresh_token": "r", "client_id": "c", "client_secret": "s"}).encode()
+
+
+@pytest.fixture
+def pw_client(populated):
+    c = Client(populated.cfg, password="s3cret")
+    yield c
+    c.close()
+
+
+def test_upload_token_from_dashboard(pw_client, populated):
+    status, r = upload(pw_client, "token", TOKEN)
+    assert status == 200 and r["ok"], r
+    assert "Saved token.json" in r["msg"]
+    assert json.loads(populated.cfg.youtube.token.read_text())["refresh_token"] == "r"
+    _, page = pw_client.get("/system", auth="s3cret")
+    assert "action='/upload/token'" in page and "present" in page
+
+
+def test_wrong_upload_is_reported_not_saved(pw_client, populated):
+    status, r = upload(pw_client, "client_secrets", TOKEN)
+    assert status == 200 and not r["ok"] and "looks like token.json" in r["err"]
+    assert not populated.cfg.youtube.client_secrets.exists()
+
+
+@pytest.mark.parametrize(
+    ("kw", "code"),
+    [({"auth": None}, 401), ({"auth": "wrong"}, 401), ({"origin": False}, 403)],
+)
+def test_upload_refused_without_login_or_from_another_site(pw_client, populated, kw, code):
+    assert upload(pw_client, "token", TOKEN, **kw)[0] == code
+    assert not populated.cfg.youtube.token.exists()
+
+
+def test_upload_unknown_file_404(pw_client):
+    assert upload(pw_client, "config", b"x")[0] == 404
+
+
+def test_uploads_off_without_a_password(client, populated):
+    status, body = upload(client, "token", TOKEN, auth=None)
+    assert status == 403 and "WEB_PASSWORD" in body
+    assert not populated.cfg.youtube.token.exists()
+    _, page = client.get("/system")
+    assert "Uploading here is off" in page and "action='/upload/" not in page
