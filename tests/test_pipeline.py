@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -10,7 +12,7 @@ import pytest
 
 from service_upload.config import Config, Paths, YouTubeSettings
 from service_upload.detect import Detection, DetectionError
-from service_upload.pipeline import Deps, release, run_once
+from service_upload.pipeline import Deps, release, request_one, run_once
 from service_upload.state import StateStore
 
 SUNDAY = "2026-05-03 10-15-02.mp4"  # nominal start 898 s in, clock cut 838 s
@@ -361,3 +363,84 @@ def test_title_from_date(h):
     h.run()
     h.run()
     assert h.uploader.calls[0]["title"] == "Sunday Service – May 3, 2026"
+
+
+# --- processing one recording on request --------------------------------------
+
+
+def test_request_processes_only_that_recording(h):
+    h.now = NOW + 60 * 86400  # both would be skipped for their age
+    h.add(SUNDAY)
+    h.add(MONDAY)
+    request_one(h.cfg, SUNDAY)
+    out = h.run()  # one run is enough
+    assert list(out) == [SUNDAY] and out[SUNDAY].status == "done"
+    assert len(h.uploader.calls) == 1 and h.state(MONDAY) is None
+    assert h.state(SUNDAY)["trim_source"] == "audio"
+    h.run()  # the request was used up: an ordinary run again
+    assert h.state(MONDAY)["stage"] == "skipped" and len(h.uploader.calls) == 1
+
+
+def test_request_works_on_a_skipped_recording(h):
+    h.now = NOW + 60 * 86400
+    h.add(SUNDAY)
+    h.run()
+    assert h.state(SUNDAY)["stage"] == "skipped"
+    request_one(h.cfg, SUNDAY)
+    assert h.run()[SUNDAY].status == "done"
+
+
+def test_request_can_still_be_held(h):
+    h.add(EARLY)
+    request_one(h.cfg, EARLY)
+    assert h.run()[EARLY].status == "held" and h.uploader.calls == []
+
+
+def test_request_failure_is_recorded(h):
+    h.render_fails = 1
+    h.add(SUNDAY)
+    request_one(h.cfg, SUNDAY)
+    assert h.run()[SUNDAY].error and h.state(SUNDAY)["attempts"] == 1
+
+
+def test_request_refused(h):
+    with pytest.raises(FileNotFoundError):
+        request_one(h.cfg, SUNDAY)
+    for bad in ("notes.txt", "../" + SUNDAY):
+        with pytest.raises(ValueError, match="not a recording"):
+            request_one(h.cfg, bad)
+    h.add(SUNDAY, mtime=time.time())
+    with pytest.raises(ValueError, match="written to"):
+        request_one(h.cfg, SUNDAY)
+    h.add(SUNDAY)
+    request_one(h.cfg, SUNDAY)
+    h.run()
+    with pytest.raises(ValueError, match="already on YouTube"):
+        request_one(h.cfg, SUNDAY)
+
+
+@pytest.mark.parametrize("body", ["{", "[]", json.dumps({"name": SUNDAY, "at": 0})])
+def test_stale_or_broken_request_is_dropped(h, body):
+    h.add(SUNDAY)
+    req = h.cfg.paths.state_file.with_name("process.json")
+    req.parent.mkdir(parents=True, exist_ok=True)
+    req.write_text(body)
+    assert h.run()[SUNDAY].status == "waiting"  # an ordinary run
+    assert not req.exists()
+
+
+def test_waiting_recordings_are_processed_oldest_first(h):
+    names = ["2026-05-03 10-15-02.mp4", "2026-04-29 10-15-00.mp4", "2026-05-01 10-15-00.mp4"]
+    for n in names:
+        h.add(n)
+    h.run()
+    h.run()
+    assert [job.source.name for job in h.renders] == sorted(names)
+    assert len(h.uploader.calls) == 3
+
+
+def test_waits_an_hour_after_the_last_write(h):
+    h.add(SUNDAY, mtime=NOW)
+    for minutes, status in ((15, "waiting"), (59, "waiting"), (60, "done")):
+        h.now = NOW + minutes * 60
+        assert h.run()[SUNDAY].status == status

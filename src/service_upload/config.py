@@ -76,7 +76,7 @@ class Schedule:
 class WatchSettings:
     # A file must be at least this old AND unchanged in size across two
     # consecutive runs. OBS writes straight to the final filename.
-    min_age_minutes: float = 10.0
+    min_age_minutes: float = 60.0
     max_attempts: int = 3
     # Recordings stay in the watch folder after upload, and the state file is
     # what says they're done. A recording already older than this when first

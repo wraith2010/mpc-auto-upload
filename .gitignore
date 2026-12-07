@@ -3,6 +3,7 @@ client_secrets.json
 client_secret*.json
 token.json
 *.token.json
+*.json.prev
 
 # --- Live config belongs on the container, not in git (see config.example.yaml) ---
 config.yaml

@@ -37,7 +37,7 @@ schedule:
   audio_pad_seconds: 3.0          # cut this long before the detected pre-roll end
 
 watch:
-  min_age_minutes: 10             # file must be this old AND unchanged in size across two runs
+  min_age_minutes: 60             # wait this long after the last write; also unchanged in size across two runs
   max_attempts: 3                 # failures before a recording is held
   max_age_days: 7                 # older than this when first seen -> skipped, not uploaded (release to process)
 

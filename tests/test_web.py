@@ -415,3 +415,44 @@ def test_uploads_off_without_a_password(client, populated):
     assert not populated.cfg.youtube.token.exists()
     _, page = client.get("/system")
     assert "Uploading here is off" in page and "action='/upload/" not in page
+
+
+# --- processing one recording ------------------------------------------------
+
+
+def put_files(cfg):
+    for p in (cfg.youtube.client_secrets, cfg.youtube.token, cfg.paths.intro_clip):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x")
+
+
+def test_process_button(client, populated, monkeypatch):
+    req = populated.cfg.paths.state_file.with_name("process.json")
+    _, page = client.get("/recordings?show=all")
+    # only the waiting one: not the uploaded, held or ignored ones
+    assert page.count('action="/process"') == 1
+    _, page = client.get("/recording?" + urlencode({"name": WAITING}, quote_via=quote))
+    assert 'action="/process"' in page
+
+    _, r = client.post("/process", {"name": WAITING})
+    assert not r["ok"] and "intro.mp4" in r["err"] and not req.exists()
+
+    put_files(populated.cfg)
+    monkeypatch.setattr(web.App, "run_now", lambda self: ("", "no systemd"))
+    _, r = client.post("/process", {"name": WAITING})
+    assert r["err"] == "no systemd" and not req.exists()
+
+    monkeypatch.setattr(web.App, "run_now", lambda self: ("started", ""))
+    _, r = client.post("/process", {"name": WAITING})
+    assert r["ok"] and json.loads(req.read_text())["name"] == WAITING
+    _, r = client.post("/process", {"name": SUNDAY})
+    assert "already on YouTube" in r["err"]
+
+
+def test_queue_is_listed_oldest_first(tmp_path):
+    h = Harness(tmp_path)
+    names = ["2026-05-17 10-15-00.mp4", "2026-05-03 10-15-00.mp4", "2026-05-10 10-15-00.mp4"]
+    for n in names:
+        h.add(n)
+    rows = web.recordings(h.cfg, StateStore(h.cfg.paths.state_file))
+    assert [r["name"] for r in rows] == sorted(names)

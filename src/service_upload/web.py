@@ -38,7 +38,7 @@ from .checks import health_checks
 from .config import Config
 from .decision import FILENAME_RE, plan_recording
 from .history import History
-from .pipeline import fmt_seconds, preroll_reference, release
+from .pipeline import cancel_request, fmt_seconds, preroll_reference, release, request_one
 from .state import StateStore
 
 log = logging.getLogger("service_upload.web")
@@ -295,7 +295,9 @@ def recordings(cfg: Config, store: StateStore, now: float | None = None) -> list
 
     def key(r):
         group = 0 if r["attention"] else 1 if r["active"] else 3 if r["stage"] == "ignored" else 2
-        return (group, -(r["recorded"] or 0), r["name"])
+        # Waiting ones oldest first, the order runs take them in; the rest newest first.
+        t = r["recorded"] or 0
+        return (group, t if group == 1 else -t, r["name"])
 
     return sorted(out, key=key)
 
@@ -307,7 +309,7 @@ def _note(cfg: Config, row: dict, now: float, min_age: float) -> str:
     if stage == "held":
         return e(rec.get("reason") or "held for review")
     if stage == "skipped":
-        return "Already old when first seen, so not uploaded (it may be from before the uploader). Release it to process it."
+        return "Already old when first seen, so not uploaded. Process it, or release it with your own cut point."
 
     if rec.get("last_error") and stage != "done":
         tries = f"attempt {rec.get('attempts', 1)} of {cfg.watch.max_attempts}"
@@ -1057,6 +1059,24 @@ class App:
             f"<button class=ghost name=mode value=none>Release with no trim</button></form>"
         )
 
+    def can_process(self, r: dict) -> bool:
+        """Worth a Process button: it's here, not on YouTube, and wouldn't just be held again."""
+        if not r.get("file"):
+            return False
+        return r["stage"] in ("new", "seen", "rendered", "skipped") or (
+            r["stage"] == "held" and bool(r["rec"].get("attempts"))
+        )
+
+    def process_form(self, r: dict) -> str:
+        if not self.can_process(r):
+            return ""
+        return (
+            '<form method=post action="/process" data-async data-kind=run data-busy="Starting…" '
+            'data-confirm="Click again to upload">'
+            f'<input type=hidden name=name value="{e(r["name"])}">'
+            f"<button title='Process only this recording and upload it to YouTube'>{icon('upload')}Process</button></form>"
+        )
+
     def recordings_table(self, rows: list[dict]) -> str:
         out = []
         for r in rows:
@@ -1074,11 +1094,12 @@ class App:
                 f"<td>{name}<div class=note>{r['note']}</div></td>"
                 f"<td class=nowrap>{trim_cell(rec)}</td>"
                 f"<td class=nowrap>{video_cell(rec)}</td>"
-                f"<td class='num muted nowrap'>{size(r['size'])}</td></tr>"
+                f"<td class='num muted nowrap'>{size(r['size'])}</td>"
+                f"<td class=nowrap>{self.process_form(r)}</td></tr>"
             )
         return (
             "<div class='panel scroll'><table><thead><tr><th>Recorded</th><th>Stage</th><th>Recording</th>"
-            "<th>Trim</th><th>YouTube</th><th class=num>Size</th></tr></thead><tbody>"
+            "<th>Trim</th><th>YouTube</th><th class=num>Size</th><th></th></tr></thead><tbody>"
             + "".join(out)
             + "</tbody></table></div>"
         )
@@ -1168,7 +1189,7 @@ class App:
             head(
                 e(name),
                 f"in <span class=path>{e(where.as_posix())}/</span>",
-                '<a href="/recordings">← All recordings</a>',
+                f'{self.process_form(r)}<a href="/recordings">← All recordings</a>',
             ),
         ]
         if r["stage"] == "held":
@@ -1582,6 +1603,23 @@ class App:
         what = f"cut at {fmt_seconds(trim)}" if trim else "with no trim"
         return f"Released {name} {what}. It renders on the next run.", ""
 
+    def process_action(self, form: dict[str, str]) -> tuple[str, str]:
+        name = form.get("name", "")
+        # Better to say so now than after an hour's render.
+        missing = [f["label"] for f in files_mod.status(self.cfg) if not f["present"]]
+        if missing:
+            return "", f"Upload {', '.join(missing)} on the System page first."
+        try:
+            request_one(self.cfg, name)
+        except (ValueError, OSError, RuntimeError) as ex:
+            msg = str(ex)
+            return "", msg + (": try again when it finishes" if "in progress" in msg else "")
+        _, err = self.run_now()
+        if err:
+            cancel_request(self.cfg)
+            return "", err
+        return f"Processing {name} only. You'll get a note here when it finishes.", ""
+
     def run_now(self) -> tuple[str, str]:
         try:
             r = subprocess.run(
@@ -1781,6 +1819,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/release":
                 msg, err = self.app.release_action(form)
+            elif path == "/process":
+                msg, err = self.app.process_action(form)
             elif path == "/run-now":
                 msg, err = self.app.run_now()
             else:

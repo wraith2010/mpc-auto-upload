@@ -17,6 +17,7 @@ through :class:`Deps` so tests can stub them.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import time
 from collections import Counter
@@ -318,7 +319,11 @@ def run_once(cfg: Config, deps: Deps | None = None, history: History | None = No
             logging.getLogger("service_upload").addHandler(handler)
         fatal: list[str] = []
         try:
-            _scan(run, outcomes)
+            only = _take_request(cfg)
+            if only is not None:
+                _run_requested(run, only, outcomes)
+            else:
+                _scan(run, outcomes)
         except Exception as exc:
             fatal.append(f"run failed: {exc}")
             raise
@@ -349,6 +354,80 @@ def _scan(run: _Run, outcomes: list[Outcome]) -> None:
         if rec.get("stage") == Stage.UPLOADED.value and not (cfg.paths.watch_dir / name).exists():
             _finish(run, name, rec)
             outcomes.append(Outcome(name, "done", rec.get("video_id", "")))
+
+
+def _run_requested(run: _Run, name: str, outcomes: list[Outcome]) -> None:
+    """Process just ``name``, whatever its age, and leave every other recording alone."""
+    path, plan = run.cfg.paths.watch_dir / name, plan_recording(name, run.cfg.schedule)
+    if plan is None or not path.is_file():
+        raise FileNotFoundError(f"requested recording is not in the watch folder: {name}")
+    log.info("%s: processing only this recording, as requested", name)
+    try:
+        rec = run.store.get(name) or {}
+        stage = rec.get("stage")
+        resume = stage == Stage.RENDERED.value and Path(rec.get("render") or "").is_file()
+        if stage not in (Stage.DONE.value, Stage.UPLOADED.value) and not resume:
+            # Counts as a first look, so it isn't skipped for its age or made to wait for a
+            # second run. _is_stable still refuses a file that was written to recently.
+            st = path.stat()
+            run.store.update(
+                name, stage=Stage.SEEN, size=st.st_size, mtime=st.st_mtime, attempts=0, reason=None, last_error=None
+            )
+        outcomes.append(_advance(run, path, plan))
+    except Exception as exc:
+        outcomes.append(_record_failure(run, name, exc))
+
+
+REQUEST_MAX_AGE = 3600  # a request that never ran mustn't publish something by surprise later
+
+
+def _request_file(cfg: Config) -> Path:
+    return cfg.paths.state_file.with_name("process.json")
+
+
+def request_one(cfg: Config, name: str) -> None:
+    """Ask the next run to process ``name`` and nothing else."""
+    if plan_recording(name, cfg.schedule) is None or Path(name).name != name:
+        raise ValueError(f"{name} is not a recording")
+    with _run_lock(cfg.paths.state_file):
+        if StateStore(cfg.paths.state_file).stage(name) in (Stage.DONE, Stage.UPLOADED):
+            raise ValueError(f"{name} is already on YouTube")
+        path = cfg.paths.watch_dir / name
+        if not path.is_file():
+            raise FileNotFoundError(f"{name} is not in the watch folder")
+        if time.time() - path.stat().st_mtime < cfg.watch.min_age_minutes * 60:
+            raise ValueError(
+                f"{name} was written to in the last {cfg.watch.min_age_minutes:g} minutes; try again later"
+            )
+        req = _request_file(cfg)
+        tmp = req.with_name(req.name + ".tmp")
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps({"name": name, "at": time.time()}), encoding="utf-8")
+        tmp.replace(req)
+
+
+def cancel_request(cfg: Config) -> None:
+    _request_file(cfg).unlink(missing_ok=True)
+
+
+def _take_request(cfg: Config) -> str | None:
+    """The recording asked for, once: the request is removed before acting on it."""
+    req = _request_file(cfg)
+    try:
+        raw = req.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    req.unlink()
+    try:
+        data = json.loads(raw)
+        name, at = str(data["name"]), float(data["at"])
+    except (ValueError, KeyError, TypeError):
+        log.warning("ignoring an unreadable request to process one recording")
+        return None
+    if time.time() - at > REQUEST_MAX_AGE:
+        log.warning("%s: ignoring a request to process it that is over an hour old", name)
+        return None
+    return name
 
 
 def release(cfg: Config, name: str, trim_seconds: float, via: str = "command line") -> dict:

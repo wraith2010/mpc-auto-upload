@@ -108,6 +108,13 @@ fi
 log "Config"
 if [[ -f "$CONFIG_DIR/config.yaml" ]]; then
     log "  keeping existing $CONFIG_DIR/config.yaml"
+    # The wait after OBS finishes went from 10 minutes to an hour. Matches only the line this
+    # script wrote originally, so a value set by hand is left alone.
+    if grep -qE "^  min_age_minutes: 10 +# file must be this old AND" "$CONFIG_DIR/config.yaml"; then
+        cp -p "$CONFIG_DIR/config.yaml" "$CONFIG_DIR/config.yaml.bak-$(date +%Y%m%d-%H%M%S)"
+        sed -i -E "s/^  min_age_minutes: 10 +# file must be this old AND.*/  min_age_minutes: 60             # wait this long after the last write/"             "$CONFIG_DIR/config.yaml"
+        log "  min_age_minutes changed from 10 to 60 (backup kept next to the config)"
+    fi
     old_watch="$VIDEO_ROOT/incoming"
     if grep -qE "^  watch_dir: ${old_watch}( |$)" "$CONFIG_DIR/config.yaml"; then
         if [[ $watch_state == ok ]] && is_mount "$WATCH_DIR"; then

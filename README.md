@@ -265,6 +265,11 @@ instead of waiting up to 15 minutes. That relies on the polkit rule in
 `svcupload` start that one unit and nothing else. `install.sh` installs it if
 polkit is present (`apt-get install polkitd`).
 
+**Process** on a recording runs the pipeline for that one file and leaves the
+rest alone. It finds the trim automatically, ignores the recording's age, and
+uploads when the render finishes. It won't touch a file written to in the last
+hour (`watch.min_age_minutes`) or one already on YouTube, and an uncertain trim is still held.
+
 **Password.** The dashboard is open to anyone who can reach the port. To
 require a password, set it in `/etc/service-upload/env`:
 
