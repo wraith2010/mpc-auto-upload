@@ -240,6 +240,7 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
                 trim_seconds=decision.trim_seconds,
                 settings=cfg.render,
                 ffmpeg=cfg.tools.ffmpeg,
+                ffprobe=cfg.tools.ffprobe,
             )
         )
         rec = store.update(

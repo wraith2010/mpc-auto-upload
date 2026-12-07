@@ -3,8 +3,11 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from service_upload import render as render_mod
 from service_upload.config import RenderSettings
-from service_upload.render import RenderJob, build_command, partial_path, render
+from service_upload.render import ProgressLog, RenderError, RenderJob, about, build_command, partial_path, render
 
 SETTINGS = RenderSettings()
 
@@ -85,3 +88,79 @@ def test_real_render_with_ffmpeg(tmp_path, ffmpeg_exe):
     _h, m, s = dur.split(":")
     assert 4.5 <= float(s) + 60 * int(m) <= 5.6
     assert "320x180" in probe.stderr
+
+
+# --- progress and time left ---------------------------------------------------
+
+
+def reports(caplog):
+    return [r.getMessage() for r in caplog.records if r.name == "service_upload.render"]
+
+
+def feed(p, done):
+    p.feed(f"out_time_us={int(done * 1e6)}")
+    p.feed("progress=continue")
+
+
+def test_progress_estimates_time_left(caplog):
+    caplog.set_level("INFO")
+    now = [1000.0]
+    p = ProgressLog("rec.mp4", 4000.0, clock=lambda: now[0])
+    p.feed("out_time_us=N/A")
+    p.feed("progress=continue")
+    now[0] += 10
+    feed(p, 20)
+    assert reports(caplog) == []  # too soon to say
+    now[0] += 490
+    feed(p, 1000)  # 1000s of video in 500s: 2x, so 3000s more takes 1500s
+    assert len(reports(caplog)) == 1
+    assert (
+        "rendering 25%, about 25 min left, done around " in reports(caplog)[0] and "(2.0x speed)" in reports(caplog)[0]
+    )
+    now[0] += 60
+    feed(p, 1120)
+    assert len(reports(caplog)) == 1  # not on every update
+    now[0] += 60
+    feed(p, 1240)
+    assert len(reports(caplog)) == 2
+
+
+def test_progress_without_a_known_length(caplog):
+    caplog.set_level("INFO")
+    now = [0.0]
+    p = ProgressLog("rec.mp4", None, clock=lambda: now[0])
+    now[0] = 600
+    feed(p, 300)
+    assert "5 min of video done (0.5x speed)" in reports(caplog)[0]
+
+
+@pytest.mark.parametrize(("s", "text"), [(5, "1 min"), (2880, "48 min"), (3599, "1 h 0 min"), (3900, "1 h 5 min")])
+def test_about(s, text):
+    assert about(s) == text
+
+
+def test_real_ffmpeg_reports_progress(tmp_path, ffmpeg_exe, caplog, monkeypatch):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(render_mod, "FIRST_REPORT_SECONDS", 0)
+    monkeypatch.setattr(render_mod, "output_seconds", lambda job: 40.0)
+    clip = tmp_path / "c.mp4"
+    src = ["-f", "lavfi", "-i", "testsrc=s=640x360:r=25:d=20", "-f", "lavfi", "-i", "sine=duration=20"]
+    subprocess.run([ffmpeg_exe, "-v", "error", *src, "-preset", "ultrafast", str(clip)], check=True)
+    real = build_command
+    monkeypatch.setattr(
+        render_mod, "build_command", lambda j, o: [("0.2" if a == "5" else a) for a in real(j, o)]
+    )  # report often enough for a short clip
+    j = RenderJob(clip, clip, tmp_path / "out.mp4", 0, RenderSettings(width=640, height=360, fps=25), ffmpeg_exe)
+    render(j)
+    assert j.output.exists()
+    assert any("% " in m or "%," in m for m in reports(caplog)), reports(caplog)
+    assert "render finished" in reports(caplog)[-1]
+
+
+def test_failed_render_still_says_why(tmp_path, ffmpeg_exe):
+    bad = tmp_path / "bad.mp4"
+    bad.write_bytes(b"not a video")
+    j = RenderJob(bad, bad, tmp_path / "out.mp4", 0, SETTINGS, ffmpeg_exe)
+    with pytest.raises(RenderError, match="Invalid data"):
+        render(j)
+    assert not j.output.exists() and not partial_path(j.output).exists()
