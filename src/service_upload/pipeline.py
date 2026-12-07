@@ -31,11 +31,17 @@ from .config import Config
 from .decision import Action, Plan, TrimDecision, plan_recording, resolve_trim
 from .detect import Detection, DetectionError
 from .history import History, HistoryLogHandler
+from .limits import uploads_left
 from .render import RenderJob
 from .state import Stage, StateStore
 from .upload import Uploader, YouTubeUploader, make_title
 
 log = logging.getLogger(__name__)
+
+LIMIT_REACHED = "today's upload limit is used up"
+# Catching up can take all day; systemd kills a run at 6 hours (TimeoutStartSec). Past this,
+# leave the rest for the next run rather than start a render that might be cut off.
+RUN_BUDGET_SECONDS = 3 * 3600
 
 
 def _default_uploader(cfg: Config) -> Uploader:
@@ -210,6 +216,9 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
                 run.event(name, "new", "found in the watch folder", {"size": st.st_size})
             store.update(name, stage=Stage.SEEN, size=st.st_size, mtime=st.st_mtime)
             return Outcome(name, "waiting", "not yet stable")
+        # Checked before rendering, so renders that can't be uploaded don't pile up.
+        if not uploads_left(cfg, store):
+            return Outcome(name, "waiting", LIMIT_REACHED)
 
         run.last_detection = None
         decision = _decide(run, path, plan, rec)
@@ -264,6 +273,8 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
         if not render_path.exists():
             store.update(name, stage=Stage.SEEN, last_error="rendered file missing; will re-render")
             return Outcome(name, "waiting", "render missing; will re-render next run")
+        if not uploads_left(cfg, store):
+            return Outcome(name, "waiting", LIMIT_REACHED)
         title = make_title(cfg.youtube.title_template, plan.recorded_at)
         log.info("%s: uploading as %r (unlisted)", name, title)
         video_id = run.uploader.upload(
@@ -340,7 +351,12 @@ def _scan(run: _Run, outcomes: list[Outcome]) -> None:
     if not cfg.paths.watch_dir.is_dir():
         raise FileNotFoundError(f"watch dir does not exist: {cfg.paths.watch_dir}")
 
+    started = time.monotonic()
+    # Names start with the date, so this is oldest first.
     for path in sorted(p for p in cfg.paths.watch_dir.iterdir() if p.is_file()):
+        if time.monotonic() - started > RUN_BUDGET_SECONDS:
+            log.info("this run has been going a while; the rest wait for the next one")
+            break
         plan = plan_recording(path.name, cfg.schedule)
         if plan is None:
             continue  # not a recording: ignored entirely, not even recorded
@@ -376,6 +392,22 @@ def _run_requested(run: _Run, name: str, outcomes: list[Outcome]) -> None:
         outcomes.append(_advance(run, path, plan))
     except Exception as exc:
         outcomes.append(_record_failure(run, name, exc))
+
+
+def queue_skipped(cfg: Config) -> int:
+    """Put every skipped recording back in the queue. Returns how many."""
+    with _run_lock(cfg.paths.state_file):
+        store = StateStore(cfg.paths.state_file)
+        n = 0
+        for name, rec in store.items():
+            path = cfg.paths.watch_dir / name
+            if rec.get("stage") != Stage.SKIPPED.value or not path.is_file():
+                continue
+            st = path.stat()
+            store.update(name, stage=Stage.SEEN, size=st.st_size, mtime=st.st_mtime, reason=None, attempts=0)
+            n += 1
+    log.info("%d skipped recording(s) queued", n)
+    return n
 
 
 REQUEST_MAX_AGE = 3600  # a request that never ran mustn't publish something by surprise later

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import time
@@ -10,9 +11,10 @@ from pathlib import Path
 
 import pytest
 
+from service_upload import limits, pipeline
 from service_upload.config import Config, Paths, YouTubeSettings
 from service_upload.detect import Detection, DetectionError
-from service_upload.pipeline import Deps, release, request_one, run_once
+from service_upload.pipeline import Deps, queue_skipped, release, request_one, run_once
 from service_upload.state import StateStore
 
 SUNDAY = "2026-05-03 10-15-02.mp4"  # nominal start 898 s in, clock cut 838 s
@@ -444,3 +446,89 @@ def test_waits_an_hour_after_the_last_write(h):
     for minutes, status in ((15, "waiting"), (59, "waiting"), (60, "done")):
         h.now = NOW + minutes * 60
         assert h.run()[SUNDAY].status == status
+
+
+# --- daily upload limit -------------------------------------------------------
+
+THREE = ["2026-04-29 10-15-00.mp4", "2026-05-01 10-15-00.mp4", "2026-05-03 10-15-02.mp4"]
+
+
+def limited(h, n):
+    h.cfg = dataclasses.replace(h.cfg, youtube=dataclasses.replace(h.cfg.youtube, daily_limit=n))
+    for name in THREE:
+        h.add(name)
+    h.run()
+
+
+def test_default_daily_limit(h):
+    assert h.cfg.youtube.daily_limit == 10
+
+
+def test_daily_limit_stops_after_the_oldest(h):
+    limited(h, 2)
+    out = h.run()
+    assert [out[n].status for n in THREE] == ["done", "done", "waiting"]
+    assert len(h.renders) == 2  # the third isn't even rendered
+    h.run()
+    assert len(h.uploader.calls) == 2 and not h.state(THREE[2]).get("attempts")
+
+
+def test_daily_limit_resets_at_midnight(h):
+    limited(h, 2)
+    h.run()
+    store = StateStore(h.cfg.paths.state_file)
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    for n in THREE[:2]:
+        store.update(n, uploaded_at=midnight - 1)  # just before midnight
+    assert h.run()[THREE[2]].status == "done"
+
+
+def test_limit_override_is_for_today_only(h):
+    limited(h, 1)
+    h.run()
+    limits.set_override(h.cfg, 3)
+    assert limits.limit_today(h.cfg) == 3
+    assert limits.limit_today(h.cfg, time.time() + 86400) == 1
+    h.run()
+    assert len(h.uploader.calls) == 3
+
+
+def test_limit_lowered_after_render_keeps_the_render(h):
+    limited(h, 1)
+    limits.set_override(h.cfg, 0)
+    out = h.cfg.paths.work_dir / "r.mp4"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(b"x")
+    StateStore(h.cfg.paths.state_file).update(THREE[0], stage="rendered", render=str(out))
+    assert h.run()[THREE[0]].status == "waiting" and out.exists() and h.uploader.calls == []
+    limits.set_override(h.cfg, None)
+    assert h.run()[THREE[0]].status == "done"
+
+
+def test_bad_override_ignored(h):
+    f = h.cfg.paths.state_file.with_name("upload_limit.json")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    for text in ("{", "[]", "{}"):
+        f.write_text(text)
+        assert limits.limit_today(h.cfg) == 10
+    for n in (-1, 101):
+        with pytest.raises(ValueError):
+            limits.set_override(h.cfg, n)
+
+
+def test_long_run_leaves_the_rest_for_the_next(h, monkeypatch):
+    limited(h, 10)
+    monkeypatch.setattr(pipeline, "RUN_BUDGET_SECONDS", -1)
+    assert h.run() == {}
+    monkeypatch.undo()
+    assert len(h.run()) == 3
+
+
+def test_queue_skipped(h):
+    h.now = NOW + 60 * 86400
+    limited(h, 2)
+    assert h.state(THREE[0])["stage"] == "skipped"
+    assert queue_skipped(h.cfg) == 3
+    out = h.run()
+    assert [out[n].status for n in THREE] == ["done", "done", "waiting"]
+    assert queue_skipped(h.cfg) == 0

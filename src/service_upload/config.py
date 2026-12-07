@@ -52,6 +52,7 @@ class YouTubeSettings:
     description: str = ""
     category_id: str = "29"  # Nonprofits & Activism
     tags: tuple[str, ...] = ()
+    daily_limit: int = 10  # uploads per day, midnight to midnight; the dashboard can override it for a day
 
 
 @dataclass(frozen=True)
@@ -178,6 +179,9 @@ def config_from_dict(raw: dict) -> Config:
         y["tags"] = tuple(y["tags"] or ())
     if "category_id" in y:
         y["category_id"] = str(y["category_id"])
+    limit = y.get("daily_limit", 0)
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+        raise ConfigError("youtube.daily_limit must be a whole number, 0 or more")
     youtube = YouTubeSettings(**y)
 
     s = dict(_known(_section(raw, "schedule"), "schedule", Schedule))

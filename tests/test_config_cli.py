@@ -102,3 +102,12 @@ def test_old_config_with_done_dir_still_loads():
     raw["paths"]["done_dir"] = "/x/done"  # configs written before originals stopped moving
     cfg = config_from_dict(raw)
     assert cfg.watch.max_age_days == 7
+
+
+@pytest.mark.parametrize("bad", [-1, "ten", None, True])
+def test_bad_daily_limit(bad):
+    raw = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+    assert config_from_dict(raw).youtube.daily_limit == 10
+    raw["youtube"]["daily_limit"] = bad
+    with pytest.raises(ConfigError, match="daily_limit"):
+        config_from_dict(raw)

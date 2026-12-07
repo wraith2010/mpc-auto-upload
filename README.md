@@ -270,6 +270,11 @@ rest alone. It finds the trim automatically, ignores the recording's age, and
 uploads when the render finishes. It won't touch a file written to in the last
 hour (`watch.min_age_minutes`) or one already on YouTube, and an uncertain trim is still held.
 
+**Daily limit.** At most `youtube.daily_limit` (10) recordings are uploaded per
+day, counted from midnight in the container's timezone; the rest wait, oldest
+first. The Recordings page can change the limit for today only (0 to 100), and
+its Skipped tab can queue the whole backlog.
+
 **Password.** The dashboard is open to anyone who can reach the port. To
 require a password, set it in `/etc/service-upload/env`:
 

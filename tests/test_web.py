@@ -456,3 +456,41 @@ def test_queue_is_listed_oldest_first(tmp_path):
         h.add(n)
     rows = web.recordings(h.cfg, StateStore(h.cfg.paths.state_file))
     assert [r["name"] for r in rows] == sorted(names)
+
+
+# --- daily limit --------------------------------------------------------------
+
+
+def test_daily_limit_from_dashboard(client, populated, monkeypatch):
+    monkeypatch.setattr(web.App, "run_now", lambda self: ("started", ""))
+    put_files(populated.cfg)
+    _, page = client.get("/recordings")
+    assert "1 of 10 uploads used today" in page
+    _, r = client.post("/limit", {"limit": "1"})
+    assert r["ok"] and "Up to 1" in r["msg"]
+    _, page = client.get("/recordings")
+    assert "1 of 1 uploads used today" in page and "Back to 10" in page
+    _, r = client.post("/process", {"name": WAITING})
+    assert "limit is used up" in r["err"]
+    for bad in ("x", "-1", "101"):
+        assert not client.post("/limit", {"limit": bad})[1]["ok"]
+    assert client.post("/limit", {"limit": ""})[1]["ok"]
+    assert "1 of 10 uploads used today" in client.get("/recordings")[1]
+    assert client.post("/process", {"name": WAITING})[1]["ok"]
+
+
+def test_queue_backlog_from_dashboard(tmp_path):
+    h = Harness(tmp_path)
+    h.now += 60 * 86400
+    h.add(SUNDAY)
+    h.run()
+    c = Client(h.cfg)
+    try:
+        assert "Queue all 1" in c.get("/recordings?show=skipped")[1]
+        assert "Queue all" not in c.get("/recordings?show=all")[1]
+        assert c.post("/queue-skipped", {})[1]["ok"]
+        assert h.state(SUNDAY)["stage"] == "seen"
+        c.post("/limit", {"limit": "0"})
+        assert "continues after midnight" in c.get("/recordings")[1]
+    finally:
+        c.close()

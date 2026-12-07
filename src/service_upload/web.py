@@ -32,13 +32,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from . import __version__
+from . import __version__, limits
 from . import files as files_mod
 from .checks import health_checks
 from .config import Config
 from .decision import FILENAME_RE, plan_recording
 from .history import History
-from .pipeline import cancel_request, fmt_seconds, preroll_reference, release, request_one
+from .pipeline import cancel_request, fmt_seconds, preroll_reference, queue_skipped, release, request_one
 from .state import StateStore
 
 log = logging.getLogger("service_upload.web")
@@ -258,6 +258,7 @@ def recordings(cfg: Config, store: StateStore, now: float | None = None) -> list
     """
     now = time.time() if now is None else now
     min_age = cfg.watch.min_age_minutes * 60
+    full = not limits.uploads_left(cfg, store, now)
     rows: dict[str, dict] = {}
     for name, rec in store.items():
         rows[name] = {"name": name, "rec": rec, "stage": rec.get("stage", "seen")}
@@ -290,6 +291,9 @@ def recordings(cfg: Config, store: StateStore, now: float | None = None) -> list
         row["display"] = "error" if failing else stage
         row["attention"] = stage == "held" or failing
         row["note"] = _note(cfg, row, now, min_age)
+        ready = row["note"].endswith(" on the next run.") or "renders on the next run" in row["note"]
+        if full and ready and stage in ("seen", "rendered"):
+            row["note"] = "Ready, but today's upload limit is used up: continues after midnight."
         row["active"] = stage in ("new", "seen", "rendered", "uploaded")
         out.append(row)
 
@@ -485,6 +489,9 @@ tr.ignored td{opacity:.6}
 .zero{color:var(--dim)}
 .path{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;word-break:break-all}
 .dim{color:var(--dim)}.muted{color:var(--muted)}
+.limit{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 20px;padding:14px 18px;margin-bottom:16px}
+.limit .acts{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.limit form{margin:0}
+.limit .group input{width:76px}.limit .s{color:var(--muted);font-size:13px}
 .files{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
 .fc{display:flex;flex-direction:column;gap:6px;background:var(--surface);border:1px solid var(--line);
 border-radius:var(--radius);box-shadow:var(--shadow);padding:16px 18px}
@@ -1104,6 +1111,58 @@ class App:
             + "</tbody></table></div>"
         )
 
+    def limit_card(self) -> str:
+        cfg = self.cfg
+        used, limit, over = limits.uploads_today(self.store()), limits.limit_today(cfg), limits.override(cfg)
+        sub = (
+            f"Changed for today only: goes back to {cfg.youtube.daily_limit} at midnight."
+            if over is not None
+            else "Resets at midnight. Raise it for today to catch up."
+        )
+        reset = (
+            '<form method=post action="/limit" data-async data-reload><input type=hidden name=limit value="">'
+            f"<button class=ghost>Back to {cfg.youtube.daily_limit}</button></form>"
+            if over is not None
+            else ""
+        )
+        return (
+            f"<div class='panel limit'><div><b>{used} of {limit} uploads used today</b><div class=s>{sub}</div></div>"
+            '<div class=acts><form method=post action="/limit" data-async data-reload><span class=group>'
+            f"<input type=number name=limit min=0 max={limits.YOUTUBE_MAX} value={limit} required "
+            "aria-label='Uploads allowed today'><button>Set for today</button></span></form>"
+            f"{reset}</div></div>"
+        )
+
+    def queue_card(self, n: int) -> str:
+        return (
+            f"<div class='panel limit'><div><b>Upload the backlog</b><div class=s>Queues all {n}, oldest first, up to "
+            "the daily limit. Includes any you've already put on YouTube yourself.</div></div>"
+            '<div class=acts><form method=post action="/queue-skipped" data-async data-reload '
+            f'data-confirm="Click again: upload all {n}"><button>{icon("upload")}Queue all {n}</button></form></div></div>'
+        )
+
+    def limit_action(self, form: dict[str, str]) -> tuple[str, str]:
+        text = form.get("limit", "").strip()
+        try:
+            n = int(text) if text else None
+        except ValueError:
+            return "", "The limit must be a whole number."
+        try:
+            limits.set_override(self.cfg, n)
+        except (ValueError, OSError) as ex:
+            return "", str(ex)
+        if n is None:
+            return f"Back to {self.cfg.youtube.daily_limit} uploads a day.", ""
+        return f"Up to {n} uploads today. Back to {self.cfg.youtube.daily_limit} at midnight.", ""
+
+    def queue_action(self) -> tuple[str, str]:
+        try:
+            n = queue_skipped(self.cfg)
+        except (OSError, RuntimeError) as ex:
+            msg = str(ex)
+            return "", msg + (": try again when it finishes" if "in progress" in msg else "")
+        return f"Queued {n}, oldest first. They start on the next run.", ""
+
     def recordings_page(self, q: dict) -> str:
         rows = recordings(self.cfg, self.store())
         show = q.get("show", "queue")
@@ -1137,7 +1196,12 @@ class App:
             "Recordings",
             f"Work to do and work done. Watching <span class=path>{e(self.cfg.paths.watch_dir.as_posix())}</span>.",
             seg,
-        ) + (self.recordings_table(picked) if picked else empty(blank, show == "attention"))
+        )
+        body += self.limit_card()
+        n = sum(1 for r in picked if r["stage"] == "skipped" and r.get("file"))
+        if show == "skipped" and n:
+            body += self.queue_card(n)
+        body += self.recordings_table(picked) if picked else empty(blank, show == "attention")
         return self.page("Recordings", body, "/recordings")
 
     def recording_page(self, name: str, q: dict) -> str | None:
@@ -1519,6 +1583,7 @@ class App:
             ("Pad before detected start", f"{s.audio_pad_seconds:g}s"),
             ("File must be stable for", f"{w.min_age_minutes:g} min, same size on two checks"),
             ("Held after", f"{w.max_attempts} failures in a row"),
+            ("Daily upload limit", f"{cfg.youtube.daily_limit}, resets at midnight"),
             ("Colour preset", rd.eq),
             ("Loudness", rd.loudnorm),
             ("Output", f"{rd.width}×{rd.height} @ {rd.fps} fps, x264 crf {rd.crf}"),
@@ -1609,6 +1674,8 @@ class App:
         missing = [f["label"] for f in files_mod.status(self.cfg) if not f["present"]]
         if missing:
             return "", f"Upload {', '.join(missing)} on the System page first."
+        if not limits.uploads_left(self.cfg, self.store()):
+            return "", "Today's upload limit is used up. Raise it at the top of the Recordings page."
         try:
             request_one(self.cfg, name)
         except (ValueError, OSError, RuntimeError) as ex:
@@ -1821,6 +1888,10 @@ class Handler(BaseHTTPRequestHandler):
                 msg, err = self.app.release_action(form)
             elif path == "/process":
                 msg, err = self.app.process_action(form)
+            elif path == "/limit":
+                msg, err = self.app.limit_action(form)
+            elif path == "/queue-skipped":
+                msg, err = self.app.queue_action()
             elif path == "/run-now":
                 msg, err = self.app.run_now()
             else:
