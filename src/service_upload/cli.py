@@ -69,7 +69,7 @@ def _cmd_web(cfg, args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="service-upload",
-        description="Trim, brand, correct and upload weekly service recordings (unlisted) to YouTube.",
+        description="Trim, brand, correct and upload weekly service recordings (public) to YouTube.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(

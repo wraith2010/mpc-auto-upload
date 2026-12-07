@@ -1,5 +1,5 @@
 [Unit]
-Description=Process and upload service recordings (unlisted)
+Description=Process and upload service recordings (public)
 Documentation=file:///opt/service-upload/README.md
 After=network-online.target local-fs.target
 Wants=network-online.target

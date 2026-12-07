@@ -34,7 +34,8 @@ Steps:
 4. **Adaptive threshold.** Otsu's method splits the scores into "matching"
    and "not matching" for *this* recording, so the threshold follows room
    noise and stream bitrate. If the two groups aren't clearly separated, or
-   the matching group isn't a strong match, we refuse.
+   the matching group isn't a strong match, we refuse. With a learned loop the
+   threshold also has a fixed floor (``MIN_LEARNED_THRESHOLD``).
 5. **Run logic.** The trim point is the end of the last matching run that
    lasts at least ``MIN_RUN_SECONDS``, provided at least ``MIN_TAIL_SECONDS``
    of non-matching audio follows it. Otherwise we refuse.
@@ -81,10 +82,16 @@ MAX_GAP_SECONDS = 1.0  # dropouts this short inside a run are bridged
 OTSU_BINS = 64
 
 # --- Learning the loop from the recording -------------------------------------
-LEARN_MAX_SECONDS = 600.0  # use at most this much of the opening
+LEARN_MAX_SECONDS = 900.0  # use at most this much of the opening; must hold MIN_CYCLES of the loop (5:00 in 2026)
 LEARN_SKIP_SECONDS = 2.0  # skip the first moments (encoder start-up, fades)
 MIN_PERIOD_SECONDS = 15.0  # shorter repeats are beats and bars, not the loop
 MIN_CYCLES = 2.0  # the opening must hold at least this many loops
+# From 25 real services: the true loop repeats at 0.92-0.97, and the best wrong one (the same
+# music a few bars out) at 0.83. Refuse anything that might be the latter.
+MIN_LOOP_SCORE = 0.88
+# The pre-roll matches its own loop at 0.95+, while worship music can pass 0.8 for a minute at a
+# time. Otsu's split alone can land between quiet speech and music, and take music for pre-roll.
+MIN_LEARNED_THRESHOLD = 0.9
 MIN_PERIOD_PROMINENCE = 0.1  # loop-lag similarity must stand this far above the typical lag
 PERIOD_TOLERANCE = 0.02  # prefer the shortest lag scoring this close to the best (not 2x, 3x the loop)
 
@@ -241,7 +248,7 @@ def learn_loop(samples: np.ndarray) -> tuple[np.ndarray | None, float, str]:
     sims = _lag_similarity(feat, max_lag)[min_lag:]
     best = float(sims.max())
     typical = float(np.median(sims))
-    if best < MIN_MATCH_SCORE or best - typical < MIN_PERIOD_PROMINENCE:
+    if best < MIN_LOOP_SCORE or best - typical < MIN_PERIOD_PROMINENCE:
         return None, 0.0, f"no repeating pre-roll in the opening audio (best repeat {best:.2f}, typical {typical:.2f})"
     # The loop repeats at 2x and 3x its length too; take the first peak that
     # scores about as well as the best.
@@ -308,14 +315,14 @@ def _bridge(mask: np.ndarray, max_gap: int) -> np.ndarray:
     return out
 
 
-def decide(scores: np.ndarray, start: float = 0.0) -> Detection:
+def decide(scores: np.ndarray, start: float = 0.0, min_threshold: float = 0.0) -> Detection:
     """Turn per-frame match scores into a transition time, or a refusal."""
     min_run = round(MIN_RUN_SECONDS * FRAME_RATE)
     min_tail = round(MIN_TAIL_SECONDS * FRAME_RATE)
     if scores.size < min_run + min_tail:
         return Detection(None, "search window too short")
 
-    thr = _otsu(scores)
+    thr = max(_otsu(scores), min_threshold)
     high, low = scores[scores >= thr], scores[scores < thr]
     if high.size == 0 or low.size == 0:
         return Detection(None, "no separation in match scores", threshold=thr)
@@ -394,7 +401,7 @@ def find_preroll_end(
     rec = _features_from_chunks(_iter_pcm(Path(recording), start, duration, ffmpeg))
     if rec.shape[0] == 0:
         return Detection(None, "no audio in search window", loop_seconds=loop_seconds)
-    det = decide(_match_scores(rec, ref), start)
+    det = decide(_match_scores(rec, ref), start, MIN_LEARNED_THRESHOLD if loop_seconds else 0.0)
     if not loop_seconds:
         return det
     m, s = divmod(round(loop_seconds), 60)

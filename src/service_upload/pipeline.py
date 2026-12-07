@@ -277,7 +277,7 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
         if not uploads_left(cfg, store):
             return Outcome(name, "waiting", LIMIT_REACHED)
         title = make_title(cfg.youtube.title_template, plan.recorded_at)
-        log.info("%s: uploading as %r (unlisted)", name, title)
+        log.info("%s: uploading as %r (public)", name, title)
         video_id = run.uploader.upload(
             render_path,
             title=title,
@@ -395,12 +395,14 @@ def _run_requested(run: _Run, name: str, outcomes: list[Outcome]) -> None:
         outcomes.append(_record_failure(run, name, exc))
 
 
-def queue_skipped(cfg: Config) -> int:
-    """Put every skipped recording back in the queue. Returns how many."""
+def queue_skipped(cfg: Config, only: str | None = None) -> int:
+    """Put every skipped recording (or just ``only``) back in the queue. Returns how many."""
     with _run_lock(cfg.paths.state_file):
         store = StateStore(cfg.paths.state_file)
         n = 0
         for name, rec in store.items():
+            if only is not None and name != only:
+                continue
             path = cfg.paths.watch_dir / name
             if rec.get("stage") != Stage.SKIPPED.value or not path.is_file():
                 continue

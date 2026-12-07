@@ -128,3 +128,24 @@ def test_lag_similarity_matches_brute_force():
     for lag in (0, 1, 17, 50):
         brute = np.mean(np.sum(f[: 300 - lag] * f[lag:], axis=1))
         assert abs(fast[lag] - brute) < 1e-6
+
+
+def test_worship_music_after_the_preroll_is_not_taken_for_it():
+    """As in a real service: pre-roll at 0.97, then speech (0.5) and stretches of music (0.8)."""
+    from service_upload import detect
+
+    def block(seconds, level):
+        rng = np.random.default_rng(seconds)
+        return np.clip(level + rng.normal(0, 0.01, round(seconds * detect.FRAME_RATE)), 0, 1)
+
+    scores = np.concatenate([block(900, 0.97), block(400, 0.5), block(195, 0.8), block(300, 0.5)])
+    assert detect.decide(scores).end_seconds > 1400  # the split alone lands between speech and music
+    assert detect.decide(scores, 0.0, detect.MIN_LEARNED_THRESHOLD).end_seconds == pytest.approx(900, abs=1)
+
+
+def test_learning_window_holds_two_cycles_of_the_real_loop():
+    """The church's loop is 5:00; a 10-minute window, less the skipped start, is just too short for two."""
+    from service_upload import detect
+
+    usable = min(detect.LEARN_MAX_SECONDS, 830) - detect.LEARN_SKIP_SECONDS  # 10:15 start, clock cut at ~13:50
+    assert usable / detect.MIN_CYCLES > 300 * 1.05

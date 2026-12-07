@@ -10,8 +10,7 @@ systemd timer checks the recordings folder. For each finished recording it:
    to the audio.
 2. **Prepends** a branded intro clip.
 3. **Applies** a fixed colour correction and loudness normalisation (ffmpeg).
-4. **Uploads** to YouTube as **unlisted**, titled from the date. A person
-   reviews it and publishes it in YouTube Studio.
+4. **Uploads** to YouTube as **public**, titled from the date.
 
 ## The hard part: where does the service start?
 
@@ -72,9 +71,8 @@ normalisation. Only the trim varies.
 
 ### Deliberate choices that look like mistakes
 
-- **Unlisted, not public.** YouTube locks uploads from unverified API
-  projects to private, with no appeal. A person publishes each video in
-  Studio. The privacy setting is hard-coded on purpose.
+- **Public straight away.** Nobody reviews a video before it goes live, so an
+  uncertain trim is held instead. The privacy setting is hard-coded.
 - **The clock cut is 60 s *before* 10:30.** A minute of dead air is cheap.
   A clipped opening means re-rendering.
 - **Colour correction is a fixed `eq` preset**, not auto-levelling. Changing
@@ -91,8 +89,8 @@ normalisation. Only the trim varies.
 - **Old recordings are skipped, not uploaded.** Anything already more than
   `watch.max_age_days` (7) old when the uploader first sees it is marked
   *skipped*. That covers the backlog already on the share at install, and
-  stops a mass re-upload if the state file is ever lost. Release one from the
-  dashboard to process it.
+  stops a mass re-upload if the state file is ever lost. Queue one from the
+  dashboard to make it available for processing.
 
 ## Public site and the YouTube API audit
 
@@ -125,9 +123,9 @@ uploader has a project of its own, with one scope, instead of sharing the
 church's general automation project (which is branded for n8n and requests
 the full `youtube` scope).
 
-Until the audit passes, `PRIVACY_STATUS` in
-[`upload.py`](src/service_upload/upload.py) stays `unlisted`, and YouTube
-will still lock the uploads to private.
+Uploads ask to be public (`PRIVACY_STATUS` in
+[`upload.py`](src/service_upload/upload.py)), but until the audit passes
+YouTube will still lock them to private.
 
 ## Repository layout
 
@@ -138,7 +136,7 @@ src/service_upload/
   config.py      YAML config
   state.py       per-file stage tracking (atomic JSON)
   render.py      ffmpeg command (trim, intro, eq, loudnorm)
-  upload.py      YouTube resumable upload (unlisted)
+  upload.py      YouTube resumable upload (public)
   pipeline.py    one pass over the watch folder
   history.py     run history for the dashboard (SQLite next to state.json)
   checks.py      health checks shared by `check` and the dashboard
@@ -279,7 +277,7 @@ hour (`watch.min_age_minutes`) or one already on YouTube, and an uncertain trim 
 **Daily limit.** At most `youtube.daily_limit` (10) recordings are uploaded per
 day, counted from midnight in the container's timezone; the rest wait, oldest
 first. The Recordings page can change the limit for today only (0 to 100), and
-its Skipped tab can queue the whole backlog.
+its Skipped tab can queue one recording (**Queue**) or the whole backlog.
 
 **Password.** The dashboard is open to anyone who can reach the port. To
 require a password, set it in `/etc/service-upload/env`:
@@ -382,7 +380,7 @@ Or use the form on the dashboard's Overview page. It's processed on the
 next timer run. A recording that fails 3 times in a row (render or upload)
 is also held.
 
-**After each upload**, open YouTube Studio, check the video and publish it.
+**After each upload**, check the video on YouTube: it is already public.
 
 **Disk.** Renders are deleted after upload. Originals stay on the NAS,
 untouched; clean them up there whenever you like (the uploader won't mind

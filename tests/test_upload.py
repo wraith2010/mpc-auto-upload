@@ -49,12 +49,11 @@ def make(script):
 ARGS = dict(title="T", description="D", tags=("a",), category_id="29")
 
 
-def test_upload_is_unlisted_never_public():
+def test_upload_is_public():
     svc, up = make([(None, {"id": "abc"})])
     assert up.upload(Path("x.mp4"), **ARGS) == "abc"
     body = svc.inserts[0]["body"]
-    assert body["status"]["privacyStatus"] == "unlisted"
-    assert upload.PRIVACY_STATUS == "unlisted"
+    assert body["status"]["privacyStatus"] == "public"
     assert body["snippet"]["title"] == "T"
     assert body["snippet"]["categoryId"] == "29"
 

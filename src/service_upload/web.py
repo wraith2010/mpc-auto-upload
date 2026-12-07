@@ -313,7 +313,7 @@ def _note(cfg: Config, row: dict, now: float, min_age: float) -> str:
     if stage == "held":
         return e(rec.get("reason") or "held for review")
     if stage == "skipped":
-        return "Already old when first seen, so not uploaded. Process it, or release it with your own cut point."
+        return "Already old when first seen, so not uploaded. Queue it, process it now, or release it with your own cut point."
 
     if rec.get("last_error") and stage != "done":
         tries = f"attempt {rec.get('attempts', 1)} of {cfg.watch.max_attempts}"
@@ -484,7 +484,7 @@ tbody tr{transition:background .12s}tbody tr:hover{background:var(--surface2)}
 td.num,th.num{text-align:right;white-space:nowrap}
 td.when{white-space:nowrap;color:var(--muted)}
 td.when a{color:inherit}
-td.nowrap{white-space:nowrap}
+td.nowrap{white-space:nowrap}td .acts{display:flex;gap:8px;align-items:center;justify-content:flex-end}td .acts form{margin:0}
 tr.ignored td{opacity:.6}
 .zero{color:var(--dim)}
 .path{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;word-break:break-all}
@@ -1100,6 +1100,17 @@ class App:
             f"<button title='Process only this recording and upload it to YouTube'>{icon('upload')}Process</button></form>"
         )
 
+    def queue_form(self, r: dict) -> str:
+        if r["stage"] != "skipped" or not r.get("file"):
+            return ""
+        return (
+            '<form method=post action="/queue" data-async data-reload data-busy="Queueing…" '
+            'data-confirm="Click again to queue">'
+            f'<input type=hidden name=name value="{e(r["name"])}">'
+            "<button class=ghost title='Put this recording in the queue, to upload within the daily limit'>"
+            "Queue</button></form>"
+        )
+
     def recordings_table(self, rows: list[dict]) -> str:
         out = []
         for r in rows:
@@ -1118,7 +1129,7 @@ class App:
                 f"<td class=nowrap>{trim_cell(rec)}</td>"
                 f"<td class=nowrap>{video_cell(rec)}</td>"
                 f"<td class='num muted nowrap'>{size(r['size'])}</td>"
-                f"<td class=nowrap>{self.process_form(r)}</td></tr>"
+                f"<td class=nowrap><div class=acts>{self.queue_form(r)}{self.process_form(r)}</div></td></tr>"
             )
         return (
             "<div class='panel scroll'><table><thead><tr><th>Recorded</th><th>Stage</th><th>Recording</th>"
@@ -1171,12 +1182,16 @@ class App:
             return f"Back to {self.cfg.youtube.daily_limit} uploads a day.", ""
         return f"Up to {n} uploads today. Back to {self.cfg.youtube.daily_limit} at midnight.", ""
 
-    def queue_action(self) -> tuple[str, str]:
+    def queue_action(self, only: str | None = None) -> tuple[str, str]:
         try:
-            n = queue_skipped(self.cfg)
+            n = queue_skipped(self.cfg, only)
         except (OSError, RuntimeError) as ex:
             msg = str(ex)
             return "", msg + (": try again when it finishes" if "in progress" in msg else "")
+        if only is not None:
+            if not n:
+                return "", f"{only or 'That recording'} is not skipped, or has left the watch folder."
+            return f"Queued {only}. It's processed in turn, up to the daily limit.", ""
         return f"Queued {n}, oldest first. They start on the next run.", ""
 
     def recordings_page(self, q: dict) -> str:
@@ -1269,7 +1284,7 @@ class App:
             head(
                 e(name),
                 f"in <span class=path>{e(where.as_posix())}/</span>",
-                f'{self.process_form(r)}<a href="/recordings">← All recordings</a>',
+                f'{self.queue_form(r)}{self.process_form(r)}<a href="/recordings">← All recordings</a>',
             ),
         ]
         if r["stage"] == "held":
@@ -1607,7 +1622,7 @@ class App:
             ("Loudness", rd.loudnorm),
             ("Output", f"{rd.width}×{rd.height} @ {rd.fps} fps, x264 crf {rd.crf}"),
             ("YouTube title", cfg.youtube.title_template),
-            ("Privacy", "unlisted (YouTube keeps it private until the API audit passes)"),
+            ("Privacy", "public (YouTube keeps it private until the API audit passes)"),
             ("History kept", f"{cfg.dashboard.history_days} days (quiet checks: a week)"),
         ]
         body.append(self.deploy_section())
@@ -1911,6 +1926,8 @@ class Handler(BaseHTTPRequestHandler):
                 msg, err = self.app.limit_action(form)
             elif path == "/queue-skipped":
                 msg, err = self.app.queue_action()
+            elif path == "/queue":
+                msg, err = self.app.queue_action(form.get("name", ""))
             elif path == "/run-now":
                 msg, err = self.app.run_now()
             else:

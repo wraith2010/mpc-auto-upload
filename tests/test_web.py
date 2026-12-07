@@ -496,6 +496,27 @@ def test_queue_backlog_from_dashboard(tmp_path):
         c.close()
 
 
+def test_queue_one_skipped_from_dashboard(tmp_path):
+    h = Harness(tmp_path)
+    h.now += 60 * 86400
+    h.add(SUNDAY)
+    h.add(MONDAY)
+    h.run()
+    c = Client(h.cfg)
+    try:
+        assert c.get("/recordings?show=skipped")[1].count('action="/queue"') == 2
+        assert 'action="/queue"' in c.get("/recording?" + urlencode({"name": SUNDAY}, quote_via=quote))[1]
+        assert not c.post("/queue", {})[1]["ok"]  # a missing name must not queue everything
+        assert h.state(SUNDAY)["stage"] == "skipped"
+        assert c.post("/queue", {"name": SUNDAY})[1]["ok"]
+        assert h.state(SUNDAY)["stage"] == "seen" and h.state(MONDAY)["stage"] == "skipped"
+        assert not c.post("/queue", {"name": SUNDAY})[1]["ok"]
+        assert c.get("/recordings?show=all")[1].count('action="/queue"') == 1
+    finally:
+        c.close()
+    assert h.run()[SUNDAY].status == "done"
+
+
 def test_logs_update_themselves(client, populated):
     for path in ("/logs", "/logs?level=warning"):
         assert "<div id=live data-live>" in client.get(path)[1]

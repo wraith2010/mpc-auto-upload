@@ -25,7 +25,7 @@ youtube:
   category_id: "29"                           # Nonprofits & Activism
   tags: []
   daily_limit: 10                             # uploads per day, resets at midnight; override on the dashboard
-  # There is deliberately no privacy setting: uploads are always unlisted.
+  # There is no privacy setting: uploads are always public.
 
 schedule:
   service_weekday: sunday

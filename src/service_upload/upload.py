@@ -1,8 +1,7 @@
 """YouTube upload.
 
-Uploads are **unlisted** on purpose, and the privacy status is not
-configurable. YouTube locks uploads from unverified API projects to private
-with no appeal, so a human publishes each video manually in Studio.
+Uploads are **public**, and the privacy status is not configurable. YouTube
+still locks uploads to private until the API project passes its audit.
 """
 
 from __future__ import annotations
@@ -16,7 +15,7 @@ from typing import Protocol
 
 log = logging.getLogger(__name__)
 
-PRIVACY_STATUS = "unlisted"  # deliberate; do not change to "public"
+PRIVACY_STATUS = "public"
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 CHUNK_BYTES = 16 * 1024 * 1024
 MAX_RETRIES = 6
