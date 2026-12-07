@@ -225,8 +225,14 @@ them in:
 
 No pre-roll file is needed: the loop is learned from each recording.
 
-Re-run `./deploy/install.sh`. Once the files are present it enables the
-timer and runs `service-upload check`.
+Re-run `./deploy/install.sh` to check everything, then turn the timer on:
+
+```bash
+systemctl enable --now service-upload.timer
+```
+
+Installs and deploys never change the timer, so if you stop it
+(`systemctl disable --now service-upload.timer`) it stays stopped.
 
 ### 3. Point OBS at the folder
 

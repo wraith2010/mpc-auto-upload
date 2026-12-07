@@ -738,6 +738,22 @@ async function poll(){let n;try{n=await (await fetch('/api/status',{headers:{'Ac
  fast=Math.max(0,fast-1);
  timer=setTimeout(poll,(state.running||state.starting||fast)?2500:20000);}
 setStatus(state);timer=setTimeout(poll,20000);
+
+// --- logs that keep themselves up to date (#live[data-live]: the Logs page, and a run in progress)
+let liveLast=null,liveBusy=false;
+async function refreshLive(){const el=$('#live[data-live]');if(!el||document.hidden||liveBusy)return;
+ const picking=()=>{const x=getSelection();return x&&!x.isCollapsed&&el.contains(x.anchorNode);};
+ if(picking())return; // don't wipe out text being copied
+ liveBusy=true;
+ try{const res=await fetch(location.href,{cache:'no-store'});if(!res.ok)return;
+  const n=new DOMParser().parseFromString(await res.text(),'text/html').querySelector('#live');
+  if(!n||picking()||n.outerHTML===liveLast)return;
+  liveLast=n.outerHTML;
+  const d=document.documentElement,follow=d.scrollHeight>innerHeight&&innerHeight+scrollY>=d.scrollHeight-60;
+  el.replaceWith(document.adoptNode(n));stamps();
+  if(follow)scrollTo(0,d.scrollHeight);
+ }catch(e){}finally{liveBusy=false;}}
+if($('#live[data-live]')){setInterval(refreshLive,5000);document.addEventListener('visibilitychange',refreshLive);}
 """
 
 
@@ -1389,7 +1405,8 @@ class App:
         )
         body.append(f"<h2>Log · {len(logs)} lines</h2>")
         body.append(self.log_block(logs) if logs else empty("No log lines.", False, True))
-        return self.page(f"Run {run_id}", "".join(body), "/runs")
+        live = "" if r["finished"] else " data-live"  # keeps updating until the run finishes
+        return self.page(f"Run {run_id}", f"<div id=live{live}>{''.join(body)}</div>", "/runs")
 
     @staticmethod
     def log_block(lines: list[dict], show_run: bool = False) -> str:
@@ -1413,10 +1430,12 @@ class App:
         )
         body = head(
             "Logs",
-            "The last 500 lines from every run, newest at the bottom. Everything else is in "
+            "The last 500 lines from every run, newest at the bottom, updated every 5 seconds. Everything else is in "
             "<code>journalctl -u service-upload</code>.",
             seg,
-        ) + (self.log_block(lines, show_run=True) if lines else empty("No log lines yet.", not warn))
+        )
+        log_html = self.log_block(lines, show_run=True) if lines else empty("No log lines yet.", not warn)
+        body += f"<div id=live data-live>{log_html}</div>"
         return self.page("Logs", body, "/logs")
 
     def system_page(self) -> str:
@@ -1613,7 +1632,7 @@ class App:
             out.append(
                 f"<div class='alert warn'>{icon('alert')}<div><b>All three are in place, but the weekly timer is "
                 "off.</b> Turn it on in the container: <span class=path>systemctl enable --now service-upload.timer"
-                "</span> (or re-run <span class=path>deploy/install.sh</span>).</div></div>"
+                "</span>.</div></div>"
             )
         out.append("<div class=files>")
         for r in rows:

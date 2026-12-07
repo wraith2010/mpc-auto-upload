@@ -5,7 +5,8 @@
 #     sudo ./deploy/install.sh
 #
 # Idempotent: safe to re-run for upgrades. It never overwrites an existing
-# config or credentials, and only enables the timer once a token is present.
+# config or credentials, and never turns the upload timer on or off: that's yours
+# (systemctl enable --now service-upload.timer), so a stopped timer survives deploys.
 # Once installed from a git checkout, service-upload-deploy.timer re-runs it
 # for every commit on main that passes CI (see deploy/auto-deploy.sh).
 # AUTO_DEPLOY=0 leaves that timer off.
@@ -221,12 +222,14 @@ for f in "$STATE_DIR/client_secrets.json" "$STATE_DIR/token.json"; do
 done
 
 if ((${#missing[@]})); then
-    warn "timer NOT enabled; still missing:"
+    warn "still missing:"
     printf '         %s\n' "${missing[@]}" >&2
-    echo "Copy them in, then re-run this script (or: systemctl enable --now service-upload.timer)."
+    echo "Upload them on the dashboard's System page, or copy them in and re-run this script."
+fi
+if systemctl is-active -q service-upload.timer; then
+    log "Upload timer: on"
 else
-    systemctl enable --now service-upload.timer
-    log "timer enabled"
+    log "Upload timer: off (turn it on with: systemctl enable --now service-upload.timer)"
 fi
 
 log "Self-check"

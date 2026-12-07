@@ -494,3 +494,19 @@ def test_queue_backlog_from_dashboard(tmp_path):
         assert "continues after midnight" in c.get("/recordings")[1]
     finally:
         c.close()
+
+
+def test_logs_update_themselves(client, populated):
+    for path in ("/logs", "/logs?level=warning"):
+        assert "<div id=live data-live>" in client.get(path)[1]
+    assert "<div id=live>" in client.get("/runs/2")[1]  # finished: nothing more to come
+    hist = history(populated)
+    try:
+        hist.begin_run(365)
+        hist.log(1.0, "INFO", "halfway there")
+        # visible to the dashboard while the run is still going
+        _, page = client.get("/runs/4")
+        assert "<div id=live data-live>" in page and "halfway there" in page
+        assert "halfway there" in client.get("/logs")[1]
+    finally:
+        hist.close()

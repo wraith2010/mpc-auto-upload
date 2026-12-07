@@ -96,3 +96,12 @@ def test_pipeline_unit_needs_the_watch_folder_but_never_writes_it():
     assert 'WATCH_DIR="${WATCH_DIR:-/mnt/mpcstream}"' in install
     assert "/mnt/mpcstream" not in rw.split("=", 1)[1].split()
     assert "/mnt/mpcstream" in mounts.split("=", 1)[1].split()
+
+
+def test_deploys_leave_the_upload_timer_alone():
+    """Someone who stopped uploads must not have them restarted by the next commit."""
+    for name in ("install.sh", "auto-deploy.sh"):
+        for line in (ROOT / "deploy" / name).read_text(encoding="utf-8").splitlines():
+            words = line.split()
+            turns_on = words[:2] in (["systemctl", "enable"], ["systemctl", "start"], ["systemctl", "restart"])
+            assert not (turns_on and "service-upload.timer" in words), line
