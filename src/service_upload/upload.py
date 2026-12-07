@@ -1,7 +1,7 @@
 """YouTube upload.
 
-Uploads are **public**, and the privacy status is not configurable. YouTube
-still locks uploads to private until the API project passes its audit.
+Uploads are **public**, and the privacy status is not configurable. The API
+project has passed YouTube's audit, so videos go live as soon as they upload.
 """
 
 from __future__ import annotations

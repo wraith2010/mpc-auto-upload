@@ -124,8 +124,8 @@ church's general automation project (which is branded for n8n and requests
 the full `youtube` scope).
 
 Uploads ask to be public (`PRIVACY_STATUS` in
-[`upload.py`](src/service_upload/upload.py)), but until the audit passes
-YouTube will still lock them to private.
+[`upload.py`](src/service_upload/upload.py)). The project has passed the
+audit, so they go live as soon as they upload.
 
 ## Repository layout
 

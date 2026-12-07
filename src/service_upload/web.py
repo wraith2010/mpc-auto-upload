@@ -26,7 +26,7 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,6 +45,7 @@ log = logging.getLogger("service_upload.web")
 
 SERVICE, TIMER = "service-upload.service", "service-upload.timer"
 DEPLOY_TIMER = "service-upload-deploy.timer"
+TIMER_SECONDS = 15 * 60  # as OnCalendar in service-upload.timer
 REPO_URL = "https://github.com/wraith2010/mpc-auto-upload"
 # Written by deploy/install.sh next to the venv: which commit is installed.
 BUILD_FILE = Path(sys.prefix).parent / "build.json"
@@ -220,12 +221,32 @@ def commit_link(sha: str | None, short: str | None = None) -> str:
 
 
 def unix_ts(v: str | None) -> float | None:
-    if v and v.startswith("@"):
-        try:
+    """A systemd time: "@1765142100", or "Mon 2026-12-07 16:15:00 EST" for the
+    timer properties that some versions print that way despite --timestamp=unix."""
+    if not v:
+        return None
+    try:
+        if v.startswith("@"):
             return float(v[1:])
-        except ValueError:
+        m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)?( UTC)?", v)
+        if not m:
             return None
-    return None
+        at = datetime.fromisoformat(m[1])
+        return (at.replace(tzinfo=UTC) if m[2] else at).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def next_run(timer: dict[str, str], running_since: float | None, now: float) -> float | None:
+    """When the timer should next start a run; None if it's off. In the past when a run has
+    outlasted its slot: the next one then follows as soon as it finishes."""
+    if timer.get("ActiveState") != "active":
+        return None
+    at = unix_ts(timer.get("NextElapseUSecRealtime"))
+    if at and at > now:
+        return at
+    # systemd gives no time while a run is going, so work it out.
+    return ((running_since or now) // TIMER_SECONDS + 1) * TIMER_SECONDS
 
 
 def next_service(cfg: Config, now: datetime | None = None) -> datetime:
@@ -715,11 +736,13 @@ function removeItem(el){el.style.maxHeight=el.scrollHeight+'px';requestAnimation
 
 // --- live uploader status
 let state=JSON.parse($('#status-data').textContent),timer,fast=0,runBase=null;
+function nextRun(s){const due=s.next-Date.now()/1000;
+ return due<=0&&s.running?'next run when this one finishes':'next run '+(due<45?'any moment':rel(s.next));}
 function setStatus(s){state=s;const el=$('#status');let st,t,sub;
- if(s.running){st='running';t='Working now';sub=s.started?'started '+rel(s.started):'in progress';}
+ if(s.running){st='running';t='Working now';sub=(s.started?'started '+rel(s.started):'in progress')+(s.next?' · '+nextRun(s):'');}
  else if(s.starting){st='starting';t='Starting…';sub='waiting for the run to begin';}
- else if(s.timer&&s.timer!=='active'){st='off';t='Timer off';sub='runs only when started by hand';}
- else{st='idle';t='Idle';sub=s.next?'next check '+rel(s.next):(s.systemd?'no run scheduled':'timer status unavailable');}
+ else if(s.timer&&s.timer!=='active'){st='off';t='Timer off';sub='no next run: start one by hand';}
+ else{st='idle';t='Idle';sub=s.next?nextRun(s):(s.systemd?'no run scheduled':'timer status unavailable');}
  el.dataset.state=st;$('.t',el).textContent=t;$('.s',el).textContent=sub;setCount(s.attention);}
 async function poll(){let n;try{n=await (await fetch('/api/status',{headers:{'Accept':'application/json'}})).json();}catch(e){}
  if(n){
@@ -814,10 +837,11 @@ class App:
         else:  # no systemd (development): an unfinished, recent run counts as running
             running = bool(last and not last["finished"] and time.time() - last["started"] < 6 * 3600)
         rows = recordings(self.cfg, self.store()) if rows is None else rows
+        started = last["started"] if running and last and not last["finished"] else None
         return {
             "running": running,
-            "started": last["started"] if running and last and not last["finished"] else None,
-            "next": unix_ts(tmr.get("NextElapseUSecRealtime")),
+            "started": started,
+            "next": next_run(tmr, started, time.time()),
             "timer": tmr.get("ActiveState"),
             "systemd": bool(units),
             "attention": sum(1 for r in rows if r["attention"]),
@@ -1622,7 +1646,7 @@ class App:
             ("Loudness", rd.loudnorm),
             ("Output", f"{rd.width}×{rd.height} @ {rd.fps} fps, x264 crf {rd.crf}"),
             ("YouTube title", cfg.youtube.title_template),
-            ("Privacy", "public (YouTube keeps it private until the API audit passes)"),
+            ("Privacy", "public: live as soon as it uploads"),
             ("History kept", f"{cfg.dashboard.history_days} days (quiet checks: a week)"),
         ]
         body.append(self.deploy_section())

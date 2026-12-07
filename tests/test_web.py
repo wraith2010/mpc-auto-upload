@@ -221,6 +221,22 @@ def test_status_api(client):
     assert data["last"]["id"] == 3
 
 
+def test_next_run_estimate():
+    local = datetime(2026, 12, 7, 16, 15)
+    assert web.unix_ts("@1765142100") == 1765142100
+    assert web.unix_ts(f"Mon {local} EST") == local.timestamp()
+    assert web.unix_ts("Thu 1970-01-01 00:01:00 UTC") == 60
+    assert web.unix_ts("n/a") is None and web.unix_ts("") is None
+
+    on = {"ActiveState": "active", "NextElapseUSecRealtime": ""}
+    assert web.next_run({**on, "NextElapseUSecRealtime": "@950"}, None, 100) == 950  # systemd knows best
+    assert web.next_run(on, None, 1000) == 1800
+    assert web.next_run(on, 100, 500) == 900
+    assert web.next_run(on, 100, 5000) == 900  # overdue: follows the run in progress
+    assert web.next_run({"ActiveState": "inactive"}, None, 1000) is None
+    assert web.next_run({}, None, 1000) is None
+
+
 def test_favicon(client):
     status, body = client.get("/favicon.svg")
     assert status == 200 and body.startswith("<svg")
