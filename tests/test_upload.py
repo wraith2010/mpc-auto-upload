@@ -98,3 +98,35 @@ def test_make_title_fields():
 def test_from_files_requires_token(tmp_path):
     with pytest.raises(UploadError, match="authorize"):
         YouTubeUploader.from_files(tmp_path / "cs.json", tmp_path / "token.json")
+
+
+def test_authorize_asks_which_account(tmp_path, monkeypatch):
+    from google_auth_oauthlib import flow as flow_mod
+
+    from service_upload import authorize
+
+    seen = {}
+
+    class Creds:
+        refresh_token = "r"
+
+        def to_json(self):
+            return '{"refresh_token": "r"}'
+
+    class Flow:
+        @classmethod
+        def from_client_secrets_file(cls, path, scopes):
+            return cls()
+
+        def run_local_server(self, **kw):
+            seen.update(kw)
+            return Creds()
+
+    monkeypatch.setattr(flow_mod, "InstalledAppFlow", Flow)
+    secrets = tmp_path / "cs.json"
+    secrets.write_text("{}")
+    token = tmp_path / "token.json"
+    assert authorize.main(["--client-secrets", str(secrets), "--token", str(token), "--no-browser"]) == 0
+    assert token.read_text() == '{"refresh_token": "r"}'
+    assert "select_account" in seen["prompt"].split() and "consent" in seen["prompt"].split()
+    assert seen["open_browser"] is False and "{url}" in seen["authorization_prompt_message"]

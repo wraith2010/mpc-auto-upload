@@ -30,6 +30,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--token", default="token.json", type=Path, help="where to write the token (default: %(default)s)"
     )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="only print the sign-in link, so you can open it in a browser signed in to the church account",
+    )
     args = parser.parse_args(argv)
 
     if not args.client_secrets.is_file():
@@ -39,7 +44,18 @@ def main(argv: list[str] | None = None) -> int:
     from google_auth_oauthlib.flow import InstalledAppFlow
 
     flow = InstalledAppFlow.from_client_secrets_file(str(args.client_secrets), SCOPES)
-    creds = flow.run_local_server(port=0, prompt="consent", access_type="offline")
+    # select_account: always ask which Google account (and channel) to use, rather than
+    # quietly using whichever account the browser happens to be signed in to.
+    creds = flow.run_local_server(
+        port=0,
+        open_browser=not args.no_browser,
+        authorization_prompt_message=(
+            "Sign in as the account that manages the church's YouTube channel.\n"
+            "If the wrong account opens, paste this link into a private window instead:\n\n{url}\n"
+        ),
+        prompt="consent select_account",
+        access_type="offline",
+    )
     if not creds.refresh_token:
         print("no refresh token returned; revoke the app's access in your Google account and retry", file=sys.stderr)
         return 1
