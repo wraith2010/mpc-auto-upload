@@ -89,8 +89,30 @@ def test_title_is_truncated_to_youtube_limit():
 
 def test_title_names_the_day_it_was_recorded():
     template = "Sunday Service – {long_date}"
-    assert make_title(template, datetime(2026, 12, 24)) == "Thursday Service – December 24, 2026"
+    assert make_title(template, datetime(2026, 12, 23)) == "Wednesday Service – December 23, 2026"
     assert make_title(template, datetime(2026, 12, 6)) == "Sunday Service – December 6, 2026"
+
+
+@pytest.mark.parametrize(
+    ("at", "name"),
+    [
+        (datetime(2026, 12, 24, 19), "Christmas Eve"),
+        (datetime(2026, 12, 25, 10), "Christmas Day"),
+        (datetime(2028, 12, 24, 10, 15), "Sunday"),  # Christmas Eve on a Sunday: the morning service
+        (datetime(2028, 12, 24, 19), "Christmas Eve"),
+        (datetime(2026, 2, 18, 19), "Ash Wednesday"),
+        (datetime(2026, 3, 29, 10), "Palm Sunday"),
+        (datetime(2026, 4, 2, 19), "Maundy Thursday"),
+        (datetime(2026, 4, 3, 19), "Good Friday"),
+        (datetime(2026, 4, 5, 10), "Easter Sunday"),
+        (datetime(2024, 3, 31, 10), "Easter Sunday"),
+        (datetime(2025, 4, 20, 10), "Easter Sunday"),
+        (datetime(2027, 3, 28, 10), "Easter Sunday"),
+        (datetime(2038, 4, 25, 10), "Easter Sunday"),
+    ],
+)
+def test_title_names_the_holiday(at, name):
+    assert make_title("Sunday Service", at) == f"{name} Service"
 
 
 def test_default_description_matches_the_hand_written_one():
@@ -103,8 +125,10 @@ def test_default_description_matches_the_hand_written_one():
         "Visit us online: https://www.marplepres.org/\n"
         "Recorded: May 17, 2026"
     )
-    thursday = make_description("", datetime(2026, 12, 24, 19, 0), Schedule())
-    assert thursday.startswith("Join us at Marple") and thursday.endswith("December 24, 2026")
+    wednesday = make_description("", datetime(2026, 12, 23, 19, 0), Schedule())
+    assert wednesday.startswith("Join us at Marple") and wednesday.endswith("December 23, 2026")
+    eve = make_description("", datetime(2026, 12, 24, 19, 0), Schedule())
+    assert eve.startswith("Join us for Christmas Eve worship at Marple") and "live every Sunday" in eve
 
 
 def test_custom_description():

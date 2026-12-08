@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
@@ -36,17 +36,46 @@ class Uploader(Protocol):
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
+def easter(year: int) -> date:
+    """Western Easter Sunday (the anonymous Gregorian algorithm)."""
+    a, (b, c) = year % 19, divmod(year, 100)
+    d, e = divmod(b, 4)
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    n = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * n) // 451
+    month, day = divmod(h + n - 7 * m + 114, 31)
+    return date(year, month, day + 1)
+
+
+def holiday(at: datetime) -> str | None:
+    """The special service held at ``at``, such as "Christmas Eve", or None."""
+    if (at.month, at.day) == (12, 24):
+        # When it's also a Sunday, the morning is the ordinary service.
+        return None if at.weekday() == 6 and at.hour < 14 else "Christmas Eve"
+    if (at.month, at.day) == (12, 25):
+        return "Christmas Day"
+    return {
+        timedelta(-46): "Ash Wednesday",
+        timedelta(-7): "Palm Sunday",
+        timedelta(-3): "Maundy Thursday",
+        timedelta(-2): "Good Friday",
+        timedelta(0): "Easter Sunday",
+    }.get(at.date() - easter(at.year))
+
+
 def make_title(template: str, recorded_at: datetime, service_weekday: int = 6) -> str:
     """Fill the title template. Fields: ``{date}`` (datetime, so
     ``{date:%Y-%m-%d}`` works), ``{long_date}`` ("May 3, 2026") and
     ``{iso_date}`` ("2026-05-03"). The service day's name in the template becomes
-    the day of the recording, so a Thursday isn't titled "Sunday Service"."""
-    template = template.replace(DAYS[service_weekday], DAYS[recorded_at.weekday()])
+    the holiday or day of the recording: "Christmas Eve Service", "Thursday Service"."""
+    template = template.replace(DAYS[service_weekday], holiday(recorded_at) or DAYS[recorded_at.weekday()])
     long_date = f"{recorded_at:%B} {recorded_at.day}, {recorded_at:%Y}"
     return template.format(date=recorded_at, long_date=long_date, iso_date=f"{recorded_at:%Y-%m-%d}")
 
 
-SERVICE_INTRO = "Join us for {weekday} worship at Marple Presbyterian Church — a place where all are welcome."
+SERVICE_INTRO = "Join us for {occasion} worship at Marple Presbyterian Church — a place where all are welcome."
 OTHER_INTRO = "Join us at Marple Presbyterian Church — a place where all are welcome."  # recorded on another day
 DEFAULT_DESCRIPTION = """\
 {intro} Watch live every {weekday} at {service_time} on Twitch, or catch up anytime right here on YouTube.
@@ -61,10 +90,11 @@ def make_description(template: str, recorded_at: datetime, schedule: Schedule) -
     Fields: those of :func:`make_title`, plus ``{intro}``, ``{weekday}`` and
     ``{service_time}`` (the regular service: "Sunday", "10:30 AM")."""
     weekday, at = DAYS[schedule.service_weekday], schedule.service_time
-    intro = SERVICE_INTRO if recorded_at.weekday() == schedule.service_weekday else OTHER_INTRO
+    occasion = holiday(recorded_at) or (weekday if recorded_at.weekday() == schedule.service_weekday else None)
+    intro = SERVICE_INTRO.format(occasion=occasion) if occasion else OTHER_INTRO
     try:
         return (template.strip() or DEFAULT_DESCRIPTION).format(
-            intro=intro.format(weekday=weekday),
+            intro=intro,
             weekday=weekday,
             service_time=f"{at.hour % 12 or 12}:{at:%M} {'AM' if at.hour < 12 else 'PM'}",
             date=recorded_at,
