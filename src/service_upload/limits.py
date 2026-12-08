@@ -59,7 +59,9 @@ def set_override(cfg: Config, limit: int | None, now: float | None = None) -> No
 
 def uploads_today(store: StateStore, now: float | None = None) -> int:
     midnight = _now(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    return sum(1 for _, rec in store.items() if (rec.get("uploaded_at") or 0) >= midnight)
+    # Videos since replaced by a re-upload used up the quota too.
+    uploads = (v for _, rec in store.items() for v in (rec, *(rec.get("replaced") or [])))
+    return sum(1 for v in uploads if (v.get("uploaded_at") or 0) >= midnight)
 
 
 def uploads_left(cfg: Config, store: StateStore, now: float | None = None) -> int:

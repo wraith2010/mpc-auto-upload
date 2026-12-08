@@ -434,11 +434,15 @@ def request_one(cfg: Config, name: str) -> None:
             raise ValueError(
                 f"{name} was written to in the last {cfg.watch.min_age_minutes:g} minutes; try again later"
             )
-        req = _request_file(cfg)
-        tmp = req.with_name(req.name + ".tmp")
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps({"name": name, "at": time.time()}), encoding="utf-8")
-        tmp.replace(req)
+        _write_request(cfg, name)
+
+
+def _write_request(cfg: Config, name: str) -> None:
+    req = _request_file(cfg)
+    tmp = req.with_name(req.name + ".tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_text(json.dumps({"name": name, "at": time.time()}), encoding="utf-8")
+    tmp.replace(req)
 
 
 def cancel_request(cfg: Config) -> None:
@@ -485,18 +489,82 @@ def release(cfg: Config, name: str, trim_seconds: float, via: str = "command lin
             attempts=0,
             reason=None,
         )
-        _record_release(cfg, name, trim_seconds, via)
+        _record_by_hand(cfg, name, "released", f"released from the {via}", trim_seconds, via)
         return store.get(name)
 
 
-def _record_release(cfg: Config, name: str, trim_seconds: float, via: str) -> None:
+def reupload(cfg: Config, name: str, trim_seconds: float, via: str = "dashboard") -> None:
+    """Render an uploaded recording again with a new trim, and upload it as a new video.
+
+    YouTube can't replace a video's file, and the upload-only permission can't delete one, so the
+    old video stays up until someone removes it. It's kept in ``replaced`` as a reminder.
+    """
+    with _run_lock(cfg.paths.state_file):
+        store = StateStore(cfg.paths.state_file)
+        rec = store.get(name)
+        if rec is None or rec.get("stage") != Stage.DONE.value:
+            raise ValueError(f"{name} hasn't finished uploading, so there's nothing to replace")
+        path = cfg.paths.watch_dir / name
+        if not path.is_file():
+            raise FileNotFoundError(f"{name} is not in the watch folder any more")
+        # fmt_seconds rounds, so the time shown on the page can be half a second off.
+        if abs(trim_seconds - float(rec.get("trim_seconds") or 0.0)) <= 0.5:
+            raise ValueError(f"{name} is already cut at {fmt_seconds(trim_seconds)}: change the time first")
+        # Past the end, ffmpeg would happily make (and we'd publish) a video of just the intro.
+        duration = render_mod.probe_duration(path, cfg.tools.ffprobe)
+        if trim_seconds >= duration:
+            raise ValueError(f"{fmt_seconds(trim_seconds)} is past the end of the recording ({fmt_seconds(duration)})")
+        st = path.stat()
+        if time.time() - st.st_mtime < cfg.watch.min_age_minutes * 60:
+            raise ValueError(
+                f"{name} was written to in the last {cfg.watch.min_age_minutes:g} minutes; try again later"
+            )
+        replaced = list(rec.get("replaced") or [])
+        if rec.get("video_id"):
+            replaced.append({k: rec.get(k) for k in ("video_id", "title", "uploaded_at", "trim_seconds")})
+        store.update(
+            name,
+            stage=Stage.SEEN,
+            size=st.st_size,
+            mtime=st.st_mtime,
+            release={"trim_seconds": trim_seconds},
+            replaced=replaced,
+            video_id=None,
+            uploaded_at=None,
+            attempts=0,
+            reason=None,
+            last_error=None,
+        )
+        _write_request(cfg, name)
+        _record_by_hand(cfg, name, "reupload", f"re-upload requested from the {via}", trim_seconds, via)
+
+
+def old_videos(rec: dict) -> list[dict]:
+    """Videos a re-upload has replaced that haven't been marked as removed from YouTube."""
+    return [v for v in rec.get("replaced") or [] if not v.get("removed")]
+
+
+def mark_removed(cfg: Config, name: str, video_id: str) -> None:
+    """Note that someone has removed a replaced video from YouTube."""
+    with _run_lock(cfg.paths.state_file):
+        store = StateStore(cfg.paths.state_file)
+        rec = store.get(name) or {}
+        if not any(v["video_id"] == video_id for v in old_videos(rec)):
+            raise ValueError(f"{video_id or 'that video'} isn't an old version of {name}")
+        store.update(
+            name,
+            replaced=[{**v, "removed": True} if v["video_id"] == video_id else v for v in rec["replaced"]],
+        )
+
+
+def _record_by_hand(cfg: Config, name: str, outcome: str, what: str, trim_seconds: float, via: str) -> None:
     try:
         history = History.for_config(cfg)
     except Exception as exc:
-        log.warning("could not record the release of %s: %s", name, exc)
+        log.warning("%s: could not record %r: %s", name, what, exc)
         return
     try:
-        detail = f"released from the {via}: " + (f"trim {fmt_seconds(trim_seconds)}" if trim_seconds else "no trim")
-        history.event(name, "released", detail, {"trim_seconds": trim_seconds, "via": via})
+        detail = f"{what}: " + (f"trim {fmt_seconds(trim_seconds)}" if trim_seconds else "no trim")
+        history.event(name, outcome, detail, {"trim_seconds": trim_seconds, "via": via})
     finally:
         history.close()

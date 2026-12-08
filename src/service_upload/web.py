@@ -38,7 +38,17 @@ from .checks import health_checks
 from .config import Config
 from .decision import FILENAME_RE, plan_recording
 from .history import History
-from .pipeline import cancel_request, fmt_seconds, preroll_reference, queue_skipped, release, request_one
+from .pipeline import (
+    cancel_request,
+    fmt_seconds,
+    mark_removed,
+    old_videos,
+    preroll_reference,
+    queue_skipped,
+    release,
+    request_one,
+    reupload,
+)
 from .state import StateStore
 
 log = logging.getLogger("service_upload.web")
@@ -137,6 +147,7 @@ EVENT_CLASS = {
     "done": "muted",
     "error": "bad",
     "released": "info",
+    "reupload": "info",
     "skipped": "muted",
 }
 STAGE_STYLE = {  # stage -> (label, badge class)
@@ -349,6 +360,8 @@ def _note(cfg: Config, row: dict, now: float, min_age: float) -> str:
         ready_at = f["mtime"] + min_age
         if ready_at > now:
             return f"Too new: ready {when(ready_at)}."
+        if rec.get("replaced"):
+            return "Re-upload: renders on the next run with the new trim."
         if rec.get("release"):
             return "Released: renders on the next run with a manual trim."
         return "Stable: renders on the next run."
@@ -1033,6 +1046,7 @@ class App:
             flash(q),
             head("Overview", "What the uploader is doing, and anything that needs you."),
             self.deploy_alert(),
+            *(self.old_video_alerts(r) for r in rows),
             "<div class=stats>",
             *cards,
             "</div>",
@@ -1124,6 +1138,46 @@ class App:
             f"<button title='Process only this recording and upload it to YouTube'>{icon('upload')}Process</button></form>"
         )
 
+    @staticmethod
+    def can_reupload(r: dict) -> bool:
+        return r["stage"] == "done" and bool(r.get("file"))
+
+    def reupload_panel(self, r: dict) -> str:
+        if not self.can_reupload(r):
+            return ""
+        cut = fmt_seconds(r["rec"].get("trim_seconds") or 0.0)
+        return (
+            "<h2 id=reupload>Correct the trim</h2>"
+            f"<div class='panel limit'><div><b>Now cut at {cut}</b><div class=s>Type how far into the original "
+            "recording the video should start (0 keeps all of it). It's rendered again and uploaded as a new public "
+            "video with a new link. The current video stays up until you delete it in YouTube Studio; "
+            "there's a reminder once the new one is up.</div></div>"
+            '<div class=acts><form method=post action="/reupload" data-async data-kind=run data-busy="Starting…" '
+            'data-confirm="Click again to upload">'
+            f'<input type=hidden name=name value="{e(r["name"])}">'
+            f'<span class=group><input name=trim value="{cut}" placeholder="mm:ss" required '
+            'aria-label="New cut point" title="Seconds, minutes:seconds or hours:minutes:seconds">'
+            f"<button class=primary>{icon('retry')}Re-render and upload</button></span></form></div></div>"
+        )
+
+    @staticmethod
+    def old_video_alerts(r: dict) -> str:
+        """Reminders to remove videos that a re-upload has replaced, once the new one is up."""
+        if not r["rec"].get("video_id"):
+            return ""
+        return "".join(
+            f"<div class='alert warn'>{icon('alert')}<div><b>The old version is still on YouTube.</b> "
+            f"<a href='{e(rec_url(r['name']))}'>{e(r['name'])}</a> has been re-uploaded. Check the new video, then "
+            f'<a href="{e(studio_url(v["video_id"]))}" target=_blank rel=noopener>open the old one in YouTube Studio'
+            f"</a> ({e(v['video_id'])}) and delete it."
+            '<form method=post action="/old-removed" data-async data-reload data-busy="Saving…" '
+            'style="margin:8px 0 0">'
+            f'<input type=hidden name=name value="{e(r["name"])}">'
+            f'<input type=hidden name=video_id value="{e(v["video_id"])}">'
+            "<button>I've deleted it</button></form></div></div>"
+            for v in old_videos(r["rec"])
+        )
+
     def queue_form(self, r: dict) -> str:
         if r["stage"] != "skipped" or not r.get("file"):
             return ""
@@ -1145,6 +1199,7 @@ class App:
                 if r["stage"] == "ignored"
                 else f"<a class=fname href='{e(rec_url(r['name']))}'>{e(r['name'])}</a>"
             )
+            fix = f"<a href='{e(rec_url(r['name']))}#reupload'>Fix trim</a>" if self.can_reupload(r) else ""
             out.append(
                 f"<tr class='{'ignored' if r['stage'] == 'ignored' else ''}'>"
                 f"<td class=when>{when(r['recorded'])}</td>"
@@ -1153,7 +1208,7 @@ class App:
                 f"<td class=nowrap>{trim_cell(rec)}</td>"
                 f"<td class=nowrap>{video_cell(rec)}</td>"
                 f"<td class='num muted nowrap'>{size(r['size'])}</td>"
-                f"<td class=nowrap><div class=acts>{self.queue_form(r)}{self.process_form(r)}</div></td></tr>"
+                f"<td class=nowrap><div class=acts>{self.queue_form(r)}{self.process_form(r)}{fix}</div></td></tr>"
             )
         return (
             "<div class='panel scroll'><table><thead><tr><th>Recorded</th><th>Stage</th><th>Recording</th>"
@@ -1311,6 +1366,7 @@ class App:
                 f'{self.queue_form(r)}{self.process_form(r)}<a href="/recordings">← All recordings</a>',
             ),
         ]
+        body.append(self.old_video_alerts(r))
         if r["stage"] == "held":
             body.append(
                 f"<div class='alert warn'>{icon('alert')}<div><b>Held for review.</b> {r['note']}</div></div>"
@@ -1324,6 +1380,7 @@ class App:
                 f"{self.release_form(name, r).replace('data-async', 'data-async data-reload')}</div></div>"
             )
         body.append(f"<div class=facts>{''.join(facts)}</div>")
+        body.append(self.reupload_panel(r))
         body.append(f"<h2>History · {len(events)}</h2>")
         body.append(self.events_table(events, show_run=True) if events else empty("No history yet.", False, True))
         cmds = [
@@ -1726,14 +1783,45 @@ class App:
         what = f"cut at {fmt_seconds(trim)}" if trim else "with no trim"
         return f"Released {name} {what}. It renders on the next run.", ""
 
-    def process_action(self, form: dict[str, str]) -> tuple[str, str]:
-        name = form.get("name", "")
-        # Better to say so now than after an hour's render.
+    def upload_blocked(self) -> str:
+        """Why nothing can be uploaded, if so. Better to say now than after an hour's render."""
         missing = [f["label"] for f in files_mod.status(self.cfg) if not f["present"]]
         if missing:
-            return "", f"Upload {', '.join(missing)} on the System page first."
+            return f"Upload {', '.join(missing)} on the System page first."
         if not limits.uploads_left(self.cfg, self.store()):
-            return "", "Today's upload limit is used up. Raise it at the top of the Recordings page."
+            return "Today's upload limit is used up. Raise it at the top of the Recordings page."
+        return ""
+
+    def reupload_action(self, form: dict[str, str]) -> tuple[str, str]:
+        name = form.get("name", "")
+        blocked = self.upload_blocked()
+        if blocked:
+            return "", blocked
+        try:
+            trim = parse_trim(form.get("trim", ""))
+            reupload(self.cfg, name, trim)
+        except (ValueError, OSError, RuntimeError) as ex:
+            msg = str(ex)
+            return "", msg + (": try again when it finishes" if "in progress" in msg else "")
+        _, err = self.run_now()
+        if err:
+            return "", f"{name} is queued for the next run, but a run couldn't be started now. {err}"
+        what = f"cut at {fmt_seconds(trim)}" if trim else "with no trim"
+        return f"Rendering {name} again {what}, then uploading it.", ""
+
+    def removed_action(self, form: dict[str, str]) -> tuple[str, str]:
+        try:
+            mark_removed(self.cfg, form.get("name", ""), form.get("video_id", ""))
+        except (ValueError, OSError, RuntimeError) as ex:
+            msg = str(ex)
+            return "", msg + (": try again when it finishes" if "in progress" in msg else "")
+        return "Noted: the old version is gone.", ""
+
+    def process_action(self, form: dict[str, str]) -> tuple[str, str]:
+        name = form.get("name", "")
+        blocked = self.upload_blocked()
+        if blocked:
+            return "", blocked
         try:
             request_one(self.cfg, name)
         except (ValueError, OSError, RuntimeError) as ex:
@@ -1946,6 +2034,10 @@ class Handler(BaseHTTPRequestHandler):
                 msg, err = self.app.release_action(form)
             elif path == "/process":
                 msg, err = self.app.process_action(form)
+            elif path == "/reupload":
+                msg, err = self.app.reupload_action(form)
+            elif path == "/old-removed":
+                msg, err = self.app.removed_action(form)
             elif path == "/limit":
                 msg, err = self.app.limit_action(form)
             elif path == "/queue-skipped":

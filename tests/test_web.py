@@ -13,7 +13,7 @@ from urllib.parse import quote, urlencode
 
 import pytest
 
-from service_upload import web
+from service_upload import pipeline, web
 from service_upload.history import History
 from service_upload.pipeline import run_once
 from service_upload.state import StateStore
@@ -463,6 +463,63 @@ def test_process_button(client, populated, monkeypatch):
     assert r["ok"] and json.loads(req.read_text())["name"] == WAITING
     _, r = client.post("/process", {"name": SUNDAY})
     assert "already on YouTube" in r["err"]
+
+
+def test_correct_the_trim_and_reupload(client, populated, monkeypatch):
+    h, cfg = populated, populated.cfg
+    monkeypatch.setattr(pipeline.render_mod, "probe_duration", lambda p, ffprobe: 5400.0)
+    monkeypatch.setattr(web.App, "run_now", lambda self: ("started", ""))
+    put_files(cfg)
+    page_url = "/recording?" + urlencode({"name": SUNDAY}, quote_via=quote)
+
+    assert client.get("/recordings?show=all")[1].count("Fix trim") == 1
+    page = client.get(page_url)[1]
+    assert 'action="/reupload"' in page and 'value="18:17"' in page
+    for name, trim, why in (
+        (SUNDAY, "18:17", "already cut"),
+        (SUNDAY, "1:30:00", "past the end"),
+        (SUNDAY, "soon", "isn't a time"),
+        (WAITING, "5:00", "hasn't finished uploading"),
+        ("../x.mp4", "5:00", "hasn't finished uploading"),
+    ):
+        _, r = client.post("/reupload", {"name": name, "trim": trim})
+        assert why in r["err"], r
+    assert h.state(SUNDAY)["stage"] == "done"
+
+    _, r = client.post("/reupload", {"name": SUNDAY, "trim": "15:30"})
+    assert r["ok"], r
+    assert not client.post("/reupload", {"name": SUNDAY, "trim": "16:00"})[1]["ok"]  # already under way
+    assert "still on YouTube" not in client.get("/")[1]  # not until the new one is up
+    assert "Re-upload: renders on the next run" in client.get(page_url)[1]
+
+    assert h.run()[SUNDAY].status == "done"
+    assert h.renders[-1].trim_seconds == 930.0 and len(h.uploader.calls) == 2
+    rec = h.state(SUNDAY)
+    assert rec["video_id"] == "vid2" and rec["trim_source"] == "manual"
+    assert [v["video_id"] for v in rec["replaced"]] == ["vid1"]
+    assert "2 of 10 uploads used today" in client.get("/recordings")[1]
+    for path in ("/", page_url):
+        page = client.get(path)[1]
+        assert "still on YouTube" in page and "studio.youtube.com/video/vid1/edit" in page
+
+    h.run()
+    assert sum(j.source.name == SUNDAY for j in h.renders) == 2  # once only
+    assert not client.post("/old-removed", {"name": SUNDAY, "video_id": "vid2"})[1]["ok"]
+    assert client.post("/old-removed", {"name": SUNDAY, "video_id": "vid1"})[1]["ok"]
+    assert "still on YouTube" not in client.get("/")[1]
+
+
+def test_failed_reupload_keeps_the_new_trim(client, populated, monkeypatch):
+    h = populated
+    monkeypatch.setattr(pipeline.render_mod, "probe_duration", lambda p, ffprobe: 5400.0)
+    monkeypatch.setattr(web.App, "run_now", lambda self: ("", "no systemd"))
+    put_files(h.cfg)
+    _, r = client.post("/reupload", {"name": SUNDAY, "trim": "0"})
+    assert "queued for the next run" in r["err"]
+    h.render_fails = 1
+    assert h.run()[SUNDAY].error
+    assert h.run()[SUNDAY].status == "done"
+    assert [j.trim_seconds for j in h.renders if j.source.name == SUNDAY] == [1097.0, 0.0]
 
 
 def test_queue_is_listed_oldest_first(tmp_path):

@@ -274,6 +274,13 @@ rest alone. It finds the trim automatically, ignores the recording's age, and
 uploads when the render finishes. It won't touch a file written to in the last
 hour (`watch.min_age_minutes`) or one already on YouTube, and an uncertain trim is still held.
 
+**Correcting a trim.** Open an uploaded recording (or **Fix trim** in the list),
+type the new cut point and press **Re-render and upload**. The time is measured in
+the original recording, which must still be in the watch folder. YouTube can't
+replace a video's file, so this makes a new public video with a new link. The
+uploader isn't allowed to delete videos, so once the new one is up the Overview
+links to the old one in YouTube Studio until you delete it and say so.
+
 **Daily limit.** At most `youtube.daily_limit` (10) recordings are uploaded per
 day, counted from midnight in the container's timezone; the rest wait, oldest
 first. The Recordings page can change the limit for today only (0 to 100), and
