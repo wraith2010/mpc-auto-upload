@@ -49,7 +49,7 @@ class YouTubeSettings:
     client_secrets: Path
     token: Path
     title_template: str = "Sunday Service – {long_date}"
-    description: str = ""
+    description: str = ""  # blank: the built-in one, DEFAULT_DESCRIPTION in upload.py
     category_id: str = "29"  # Nonprofits & Activism
     tags: tuple[str, ...] = ()
     daily_limit: int = 10  # uploads per day, midnight to midnight; the dashboard can override it for a day

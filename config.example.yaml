@@ -20,8 +20,8 @@ paths:
 youtube:
   client_secrets: /PATH/TO/state/client_secrets.json
   token: /PATH/TO/state/token.json            # written by service-upload-authorize; holds a refresh token
-  title_template: "Sunday Service – {long_date}"  # fields: {long_date} {iso_date} {date:%...}
-  description: ""
+  title_template: "Sunday Service – {long_date}"  # fields: {long_date} {iso_date} {date:%...}; "Sunday" becomes the day recorded
+  description: ""                             # blank = the built-in one, with the date filled in; same fields as the title
   category_id: "29"                           # Nonprofits & Activism
   tags: []
   daily_limit: 10                             # uploads per day, resets at midnight; override on the dashboard

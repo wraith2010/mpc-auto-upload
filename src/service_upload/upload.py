@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
+from .config import Schedule
+
 log = logging.getLogger(__name__)
 
 PRIVACY_STATUS = "public"
@@ -31,12 +33,48 @@ class Uploader(Protocol):
         """Upload ``path`` and return the YouTube video id."""
 
 
-def make_title(template: str, recorded_at: datetime) -> str:
+DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def make_title(template: str, recorded_at: datetime, service_weekday: int = 6) -> str:
     """Fill the title template. Fields: ``{date}`` (datetime, so
     ``{date:%Y-%m-%d}`` works), ``{long_date}`` ("May 3, 2026") and
-    ``{iso_date}`` ("2026-05-03")."""
+    ``{iso_date}`` ("2026-05-03"). The service day's name in the template becomes
+    the day of the recording, so a Thursday isn't titled "Sunday Service"."""
+    template = template.replace(DAYS[service_weekday], DAYS[recorded_at.weekday()])
     long_date = f"{recorded_at:%B} {recorded_at.day}, {recorded_at:%Y}"
     return template.format(date=recorded_at, long_date=long_date, iso_date=f"{recorded_at:%Y-%m-%d}")
+
+
+SERVICE_INTRO = "Join us for {weekday} worship at Marple Presbyterian Church — a place where all are welcome."
+OTHER_INTRO = "Join us at Marple Presbyterian Church — a place where all are welcome."  # recorded on another day
+DEFAULT_DESCRIPTION = """\
+{intro} Watch live every {weekday} at {service_time} on Twitch, or catch up anytime right here on YouTube.
+Live on Twitch: https://www.twitch.tv/marplepresbyteriandigital
+Visit us online: https://www.marplepres.org/
+Recorded: {long_date}"""
+
+
+def make_description(template: str, recorded_at: datetime, schedule: Schedule) -> str:
+    """Fill the description template; a blank one means :data:`DEFAULT_DESCRIPTION`.
+
+    Fields: those of :func:`make_title`, plus ``{intro}``, ``{weekday}`` and
+    ``{service_time}`` (the regular service: "Sunday", "10:30 AM")."""
+    weekday, at = DAYS[schedule.service_weekday], schedule.service_time
+    intro = SERVICE_INTRO if recorded_at.weekday() == schedule.service_weekday else OTHER_INTRO
+    try:
+        return (template.strip() or DEFAULT_DESCRIPTION).format(
+            intro=intro.format(weekday=weekday),
+            weekday=weekday,
+            service_time=f"{at.hour % 12 or 12}:{at:%M} {'AM' if at.hour < 12 else 'PM'}",
+            date=recorded_at,
+            long_date=f"{recorded_at:%B} {recorded_at.day}, {recorded_at:%Y}",
+            iso_date=f"{recorded_at:%Y-%m-%d}",
+        )
+    except (KeyError, IndexError, ValueError, AttributeError) as exc:
+        # Not worth failing an upload over: use the text as written.
+        log.warning("youtube.description has a bad {field} (%s); using it as written", exc)
+        return template
 
 
 def build_body(*, title: str, description: str, tags: tuple[str, ...], category_id: str) -> dict:

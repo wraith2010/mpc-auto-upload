@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from service_upload import upload
-from service_upload.upload import UploadError, YouTubeUploader, make_title
+from service_upload.upload import UploadError, YouTubeUploader, make_description, make_title
 
 
 class HttpLikeError(Exception):
@@ -85,6 +85,34 @@ def test_title_is_truncated_to_youtube_limit():
     svc, up = make([(None, {"id": "abc"})])
     up.upload(Path("x.mp4"), **{**ARGS, "title": "x" * 150})
     assert len(svc.inserts[0]["body"]["snippet"]["title"]) == 100
+
+
+def test_title_names_the_day_it_was_recorded():
+    template = "Sunday Service – {long_date}"
+    assert make_title(template, datetime(2026, 12, 24)) == "Thursday Service – December 24, 2026"
+    assert make_title(template, datetime(2026, 12, 6)) == "Sunday Service – December 6, 2026"
+
+
+def test_default_description_matches_the_hand_written_one():
+    from service_upload.config import Schedule
+
+    assert make_description("", datetime(2026, 5, 17, 10, 15), Schedule()) == (
+        "Join us for Sunday worship at Marple Presbyterian Church — a place where all are welcome. "
+        "Watch live every Sunday at 10:30 AM on Twitch, or catch up anytime right here on YouTube.\n"
+        "Live on Twitch: https://www.twitch.tv/marplepresbyteriandigital\n"
+        "Visit us online: https://www.marplepres.org/\n"
+        "Recorded: May 17, 2026"
+    )
+    thursday = make_description("", datetime(2026, 12, 24, 19, 0), Schedule())
+    assert thursday.startswith("Join us at Marple") and thursday.endswith("December 24, 2026")
+
+
+def test_custom_description():
+    from service_upload.config import Schedule
+
+    d = datetime(2026, 5, 17)
+    assert make_description("{weekday} {long_date}", d, Schedule()) == "Sunday May 17, 2026"
+    assert make_description("odd {thing}", d, Schedule()) == "odd {thing}"  # doesn't block the upload
 
 
 def test_make_title_fields():

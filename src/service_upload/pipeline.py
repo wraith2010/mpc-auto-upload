@@ -34,7 +34,7 @@ from .history import History, HistoryLogHandler
 from .limits import uploads_left
 from .render import RenderJob
 from .state import Stage, StateStore
-from .upload import Uploader, YouTubeUploader, make_title
+from .upload import Uploader, YouTubeUploader, make_description, make_title
 
 log = logging.getLogger(__name__)
 
@@ -276,12 +276,12 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
             return Outcome(name, "waiting", "render missing; will re-render next run")
         if not uploads_left(cfg, store):
             return Outcome(name, "waiting", LIMIT_REACHED)
-        title = make_title(cfg.youtube.title_template, plan.recorded_at)
+        title = make_title(cfg.youtube.title_template, plan.recorded_at, cfg.schedule.service_weekday)
         log.info("%s: uploading as %r (public)", name, title)
         video_id = run.uploader.upload(
             render_path,
             title=title,
-            description=cfg.youtube.description,
+            description=make_description(cfg.youtube.description, plan.recorded_at, cfg.schedule),
             tags=cfg.youtube.tags,
             category_id=cfg.youtube.category_id,
         )

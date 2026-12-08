@@ -34,7 +34,7 @@ class FakeUploader:
             self.fail_times -= 1
             raise RuntimeError("network down")
         assert path.exists()
-        self.calls.append({"path": path, "title": title})
+        self.calls.append({"path": path, "title": title, "description": description})
         return f"vid{len(self.calls)}"
 
 
@@ -458,6 +458,13 @@ def limited(h, n):
     for name in THREE:
         h.add(name)
     h.run()
+
+
+def test_upload_has_a_dated_description(h):
+    h.add(SUNDAY)
+    h.run()
+    h.run()
+    assert h.uploader.calls[0]["description"].endswith("Recorded: May 3, 2026")
 
 
 def test_default_daily_limit(h):
