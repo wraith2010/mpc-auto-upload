@@ -8,7 +8,7 @@ any point re-enters at the right place:
   the file must be at least ``watch.min_age_minutes`` old);
 * ready -> plan, detect, decide trim, render;
 * rendered -> upload (no re-render);
-* uploaded -> move the original to the done dir and delete the render.
+* uploaded -> email the link (if set up), delete the render; the original stays put.
 
 External effects (detection, ffmpeg, ffprobe, YouTube, the clock) are injected
 through :class:`Deps` so tests can stub them.
@@ -23,9 +23,11 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from email.message import EmailMessage
 from pathlib import Path
 
 from . import detect as detect_mod
+from . import notify
 from . import render as render_mod
 from .config import Config
 from .decision import Action, Plan, TrimDecision, plan_recording, resolve_trim
@@ -55,6 +57,7 @@ class Deps:
     probe_duration: Callable[[Path, str], float] = render_mod.probe_duration
     uploader_factory: Callable[[Config], Uploader] = _default_uploader
     clock: Callable[[], float] = time.time
+    send_email: Callable[[notify.EmailSettings, EmailMessage], None] = notify.send
 
 
 @dataclass(frozen=True)
@@ -183,8 +186,32 @@ def _decide(run: _Run, path: Path, plan: Plan, rec: dict) -> TrimDecision:
     return decision
 
 
+def _email(run: _Run, name: str, rec: dict) -> None:
+    """Email the new video's link, once per video. Failing to send never stops the recording finishing."""
+    video_id = rec.get("video_id")
+    if not video_id or rec.get("emailed_video") == video_id:
+        return
+    settings = notify.load(run.cfg)
+    if not settings.enabled:
+        return
+    plan = plan_recording(name, run.cfg.schedule)
+    try:
+        msg = notify.upload_email(settings, rec, plan.recorded_at if plan else None)
+        run.deps.send_email(settings, msg)
+    except Exception as exc:
+        log.warning("%s: the email with the link wasn't sent: %s", name, exc)
+        run.store.update(name, email_error=str(exc)[-500:])
+        run.event(name, "email failed", f"{exc}"[-500:] + "; send it again from the recording's page")
+        return
+    to = list(settings.recipients)
+    run.store.update(name, emailed_video=video_id, emailed_at=time.time(), emailed_to=to, email_error=None)
+    log.info("%s: link emailed to %s", name, ", ".join(to))
+    run.event(name, "emailed", f"link sent to {', '.join(to)}", {"video_id": video_id, "to": to})
+
+
 def _finish(run: _Run, name: str, rec: dict) -> None:
-    """Delete the render; the original stays where OBS put it. The state file records it as done."""
+    """Email the link, then delete the render; the original stays where OBS put it."""
+    _email(run, name, rec)
     if rec.get("render"):
         Path(rec["render"]).unlink(missing_ok=True)
     run.store.update(name, stage=Stage.DONE, done_at=time.time())
@@ -568,3 +595,29 @@ def _record_by_hand(cfg: Config, name: str, outcome: str, what: str, trim_second
         history.event(name, outcome, detail, {"trim_seconds": trim_seconds, "via": via})
     finally:
         history.close()
+
+
+def email_again(cfg: Config, name: str, send: Callable[..., None] | None = None) -> list[str]:
+    """Send the email with ``name``'s link now (after a failure, or to check the wording). Returns who to."""
+    with _run_lock(cfg.paths.state_file):
+        store = StateStore(cfg.paths.state_file)
+        rec = store.get(name) or {}
+        if not rec.get("video_id") or rec.get("stage") not in (Stage.DONE.value, Stage.UPLOADED.value):
+            raise ValueError(f"{name} isn't on YouTube yet, so there's no link to send")
+        settings = notify.load(cfg)
+        if not settings.enabled:
+            raise ValueError("Email is turned off. Turn it on under Email on the System page.")
+        plan = plan_recording(name, cfg.schedule)
+        (send or notify.send)(settings, notify.upload_email(settings, rec, plan.recorded_at if plan else None))
+        to = list(settings.recipients)
+        store.update(name, emailed_video=rec["video_id"], emailed_at=time.time(), emailed_to=to, email_error=None)
+    try:
+        history = History.for_config(cfg)
+    except Exception as exc:
+        log.warning("%s: could not record the email: %s", name, exc)
+        return to
+    try:
+        history.event(name, "emailed", f"link sent again from the dashboard to {', '.join(to)}", {"to": to})
+    finally:
+        history.close()
+    return to

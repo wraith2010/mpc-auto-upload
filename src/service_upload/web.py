@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from . import __version__, limits
+from . import __version__, limits, notify
 from . import files as files_mod
 from .checks import health_checks
 from .config import Config
@@ -40,6 +40,7 @@ from .decision import FILENAME_RE, plan_recording
 from .history import History
 from .pipeline import (
     cancel_request,
+    email_again,
     fmt_seconds,
     mark_removed,
     old_videos,
@@ -49,7 +50,8 @@ from .pipeline import (
     request_one,
     reupload,
 )
-from .state import StateStore
+from .state import Stage, StateStore
+from .upload import make_title
 
 log = logging.getLogger("service_upload.web")
 
@@ -149,6 +151,8 @@ EVENT_CLASS = {
     "released": "info",
     "reupload": "info",
     "skipped": "muted",
+    "emailed": "ok",
+    "email failed": "bad",
 }
 STAGE_STYLE = {  # stage -> (label, badge class)
     "new": ("new", "info"),
@@ -543,6 +547,16 @@ border-top:1px solid var(--line)}
 .fc label.btn:focus-within{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 35%,transparent)}
 .fc label.btn.busy{pointer-events:none;opacity:.75}
 .note{color:var(--muted);font-size:13px;margin-top:2px}
+.form{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:12px 18px;align-items:start;padding:18px}
+.form>label{padding-top:7px;color:var(--muted)}
+.form input:not([type=checkbox]),.form textarea,.form select{width:100%;max-width:560px}
+.form .hint{color:var(--dim);font-size:12.5px;margin-top:4px;max-width:560px}
+.form .full{grid-column:1/-1}
+.form .acts{grid-column:2;display:flex;flex-wrap:wrap;gap:8px}
+.form .sep{grid-column:1/-1;border-top:1px solid var(--line);margin:4px 0}
+.check{display:flex;gap:9px;align-items:center;font-weight:550}
+.check input{width:16px;height:16px;accent-color:var(--accent)}
+.row2{display:flex;gap:10px;max-width:560px}.row2>*{flex:1;min-width:0}
 .fname{font-weight:600;word-break:break-all}
 a.fname{color:var(--text)}
 
@@ -574,8 +588,13 @@ button:disabled{opacity:.55;cursor:default;transform:none}
 @keyframes rot{to{transform:rotate(360deg)}}
 input{font:inherit;font-size:13.5px;height:34px;padding:0 11px;border-radius:9px;border:1px solid var(--line2);background:var(--surface);color:var(--text);
 transition:border-color .15s,box-shadow .15s}
-input::placeholder{color:var(--dim)}
-input:focus{border-color:var(--accent)}
+textarea,select{font:inherit;font-size:13.5px;padding:7px 11px;border-radius:9px;border:1px solid var(--line2);background:var(--surface);
+color:var(--text);transition:border-color .15s,box-shadow .15s}
+select{height:34px;padding:0 11px}
+textarea{resize:vertical;line-height:1.5}
+input::placeholder,textarea::placeholder{color:var(--dim)}
+input:focus,textarea:focus,select:focus{border-color:var(--accent)}
+textarea:focus-visible,select:focus-visible{outline:none;box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 35%,transparent)}
 .group{display:inline-flex}
 .group input{border-top-right-radius:0;border-bottom-right-radius:0;border-right:0;width:120px}
 .group button{border-top-left-radius:0;border-bottom-left-radius:0}
@@ -663,6 +682,7 @@ border:1px solid var(--line2);box-shadow:0 10px 30px rgba(0,0,0,.18);animation:t
 main{padding:22px 16px 50px}
 .rv-body,.rv-actions{padding-left:20px}
 .rv-ic{display:none}
+.form{grid-template-columns:1fr;gap:6px}.form>label{padding-top:8px}.form .acts{grid-column:1;margin-top:8px}
 }
 """
 
@@ -765,7 +785,8 @@ async function poll(){let n;try{n=await (await fetch('/api/status',{headers:{'Ac
    if(st.uploaded)parts.push(st.uploaded+' uploaded');if(st.rendered)parts.push(st.rendered+' rendered');
    if(st.new)parts.push(st.new+' new');if(st.held)parts.push(st.held+' held');
    if(n.last.errors)parts.push(n.last.errors+' error'+(n.last.errors>1?'s':''));
-   toast(n.last.errors?'bad':'ok','Run finished: '+(parts.join(' · ')||'nothing new'),
+   if(st['email failed'])parts.push('email not sent');
+   toast(n.last.errors||st['email failed']?'bad':'ok','Run finished: '+(parts.join(' · ')||'nothing new'),
     [{label:'View run',href:'/runs/'+n.last.id},{label:'Reload page',fn:()=>location.reload()}],0);
    runBase=null;fast=0;}
   let starting=runBase!==null&&!n.running;
@@ -1354,6 +1375,7 @@ class App:
                 "Open in YouTube Studio</a>"
             )
             facts.append(fact("Uploaded", when(rec.get("uploaded_at")), f"{e(rec.get('title'))}<br>{link}"))
+        facts.append(self.email_fact(r))
         if rec.get("last_error") and r["stage"] != "done":
             facts.append(fact("Last error", f"attempt {e(rec.get('attempts', 1))}", e(rec["last_error"])))
 
@@ -1646,6 +1668,7 @@ class App:
             )
         body.append("<div class=stats>" + "".join(cards) + "</div>")
         body.append(self.files_section(units))
+        body.append(self.email_section())
 
         # --- checks
         body.append(
@@ -1767,6 +1790,161 @@ class App:
             return "", f"{n.label} not saved: {ex.strerror or ex}"
         log.info("%s replaced from the dashboard (%s)", n.label, summary)
         return f"Saved {n.label} ({summary}).", ""
+
+    # ---------------------------------------------------------------- email
+    def email_section(self) -> str:
+        s = notify.load(self.cfg)
+        out = ["<h2 id=email>Email when a service is uploaded</h2>"]
+        if not self.password:
+            return "".join(out) + (
+                f"<div class='alert warn'>{icon('alert')}<div><b>Setting up email is off</b> until the dashboard has a "
+                "password, since it stores a mail password. Put <span class=path>WEB_PASSWORD=…</span> in "
+                "<span class=path>/etc/service-upload/env</span>, then "
+                "<span class=path>systemctl restart service-upload-web</span>.</div></div>"
+            )
+        if s.enabled and s.problems():
+            out.append(
+                f"<div class='alert warn'>{icon('alert')}<div><b>Email is on, but nothing can be sent yet:</b> "
+                f"{e('; '.join(s.problems()))}.</div></div>"
+            )
+        status = (
+            badge("on", "ok", f"on · to {len(s.recipients)} address{'es' if len(s.recipients) != 1 else ''}")
+            if s.enabled
+            else badge("off", "muted")
+        )
+        security = "".join(
+            f"<option value={k}{' selected' if s.security == k else ''}>{label}</option>"
+            for k, label in (
+                ("starttls", "STARTTLS (usually port 587)"),
+                ("ssl", "SSL/TLS (usually port 465)"),
+                ("none", "None (not recommended)"),
+            )
+        )
+        pw_hint = "Saved. Leave blank to keep it." if s.password else "For Gmail, an app password."
+        out.append(
+            "<div class=panel><form class=form method=post action='/email' data-async data-reload data-busy='Saving…'>"
+            f"<div class=full style='display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap'>"
+            f"<label class=check><input type=checkbox name=enabled value=1{' checked' if s.enabled else ''}>"
+            f"Email the link after each upload</label>{status}</div>"
+            "<div class='full note'>Once a service is on YouTube, everyone below gets an email with its link, asking "
+            "for it to go in this week's eblast. A corrected re-upload sends the new link too.</div>"
+            "<div class=sep></div>"
+            "<label for=em-to>Send to</label><div>"
+            f"<textarea id=em-to name=recipients rows=3 placeholder='you@example.com&#10;office@church.org'>"
+            f"{e(chr(10).join(s.recipients))}</textarea>"
+            "<div class=hint>One address per line: yourself and the church office.</div></div>"
+            "<label for=em-from>From</label><div>"
+            f"<input id=em-from name=sender value='{e(s.sender)}' placeholder='Service Uploader &lt;you@gmail.com&gt;'>"
+            "<div class=hint>Usually the same address you sign in with below.</div></div>"
+            "<div class=sep></div>"
+            "<label for=em-host>Mail server</label><div><div class=row2>"
+            f"<input id=em-host name=smtp_host value='{e(s.smtp_host)}' placeholder='smtp.gmail.com'>"
+            f"<input name=smtp_port type=number min=1 max=65535 value='{s.smtp_port}' aria-label='Port' "
+            "style='max-width:110px'></div>"
+            "<div class=hint>For Gmail: smtp.gmail.com, port 587, STARTTLS, your Gmail address as the user name, "
+            "and an <a href='https://myaccount.google.com/apppasswords' target=_blank rel=noopener>app password</a> "
+            "(needs 2-step verification on the account).</div></div>"
+            f"<label for=em-sec>Security</label><div><select id=em-sec name=security>{security}</select></div>"
+            "<label for=em-user>User name</label><div>"
+            f"<input id=em-user name=username value='{e(s.username)}' autocomplete=off placeholder='you@gmail.com'>"
+            "</div>"
+            "<label for=em-pw>Password</label><div>"
+            "<input id=em-pw name=password type=password autocomplete=new-password "
+            f"placeholder='{'••••••••' if s.password else ''}'>"
+            f"<div class=hint>{pw_hint}</div></div>"
+            "<div class=sep></div>"
+            "<label for=em-subj>Subject</label><div>"
+            f"<input id=em-subj name=subject value='{e(s.subject or notify.DEFAULT_SUBJECT)}'></div>"
+            "<label for=em-body>Message</label><div>"
+            f"<textarea id=em-body name=body rows=12>{e(s.body or notify.DEFAULT_BODY)}</textarea>"
+            f"<div class=hint>Fill-ins: {e(notify.FIELDS)}. {{title}} is the YouTube title and {{link}} the video's "
+            "link. A re-upload adds a note that it replaces the earlier link.</div></div>"
+            "<div class=acts>"
+            f"<button class=primary name=do value=save>{icon('check')}Save</button>"
+            "<button name=do value=test title='Save these settings, then send a sample to everyone on the list'>"
+            "Save and send a test</button></div>"
+            "</form></div>"
+        )
+        return "".join(out)
+
+    def email_action(self, form: dict[str, str]) -> tuple[str, str]:
+        if not self.password:
+            return "", "Set a dashboard password (WEB_PASSWORD) first: these settings include a mail password."
+        try:
+            s = notify.from_form(form, notify.load(self.cfg))
+            notify.save(self.cfg, s)
+        except notify.EmailError as ex:
+            return "", f"Not saved: {ex}."
+        except OSError as ex:
+            log.exception("saving email settings")
+            return "", f"Not saved: {ex.strerror or ex}"
+        log.info("email settings changed from the dashboard (%s)", "on" if s.enabled else "off")
+        if form.get("do") != "test":
+            if s.enabled and s.problems():
+                return f"Saved, but nothing can be sent until you {'; '.join(s.problems())}.", ""
+            return ("Saved. An email goes out after each upload." if s.enabled else "Saved. Email is off."), ""
+        try:
+            notify.send(s, self.sample_email(s))
+        except notify.EmailError as ex:
+            return "", f"Saved, but the test wasn't sent: {ex}."
+        log.info("test email sent to %s", ", ".join(s.recipients))
+        return f"Saved, and a test sent to {', '.join(s.recipients)}.", ""
+
+    def sample_email(self, s: notify.EmailSettings):
+        """A test: the latest upload's email, or a made-up one if there hasn't been one."""
+        done = [
+            (rec.get("uploaded_at") or 0, name, rec)
+            for name, rec in self.store().items()
+            if rec.get("video_id") and rec.get("stage") == Stage.DONE.value
+        ]
+        if done:
+            _, name, rec = max(done, key=lambda t: t[0])
+            plan = plan_recording(name, self.cfg.schedule)
+            at = plan.recorded_at if plan else None
+            return notify.compose(
+                s, title=rec.get("title") or name, video_id=rec["video_id"], recorded_at=at, test=True
+            )
+        at = next_service(self.cfg)
+        title = make_title(self.cfg.youtube.title_template, at, self.cfg.schedule.service_weekday)
+        return notify.compose(s, title=title, video_id="VIDEO_ID", recorded_at=at, test=True)
+
+    def email_fact(self, r: dict) -> str:
+        """For the recording page: whether its link has been emailed, and a button to send it (again)."""
+        rec = r["rec"]
+        if not rec.get("video_id") or r["stage"] not in (Stage.DONE.value, Stage.UPLOADED.value):
+            return ""
+        s = notify.load(self.cfg)
+        if rec.get("emailed_video") == rec["video_id"]:
+            v, n = (
+                f"{badge('emailed', 'ok', 'sent')} {when(rec.get('emailed_at'))}",
+                e(", ".join(rec.get("emailed_to") or [])),
+            )
+            verb = "Send again"
+        elif rec.get("email_error"):
+            v, n, verb = badge("email failed", "bad", "not sent"), e(rec["email_error"]), "Send now"
+        else:
+            v = badge("not sent", "muted")
+            n = "Email was off when this was uploaded." if rec.get("uploaded_at") else ""
+            verb = "Send now"
+        if s.enabled:
+            n += (
+                ("<br>" if n else "")
+                + "<form method=post action='/email-again' data-async data-reload data-busy='Sending…' "
+                f"data-confirm='Click again to send' style='margin:8px 0 0'>"
+                f"<input type=hidden name=name value='{e(r['name'])}'><button>{verb}</button></form>"
+            )
+        elif not rec.get("emailed_video"):
+            n += ("<br>" if n else "") + "<a href='/system#email'>Set up email</a>"
+        return f"<div class=fact><div class=k>Email</div><div class=v>{v}</div><div class=n>{n}</div></div>"
+
+    def email_again_action(self, form: dict[str, str]) -> tuple[str, str]:
+        name = form.get("name", "")
+        try:
+            to = email_again(self.cfg, name, notify.send)
+        except (ValueError, OSError, RuntimeError) as ex:  # EmailError is a ValueError
+            msg = str(ex)
+            return "", msg + (": try again when it finishes" if "in progress" in msg else "")
+        return f"Sent the link to {', '.join(to)}.", ""
 
     # -------------------------------------------------------------- actions
     def release_action(self, form: dict[str, str]) -> tuple[str, str]:
@@ -2038,6 +2216,10 @@ class Handler(BaseHTTPRequestHandler):
                 msg, err = self.app.reupload_action(form)
             elif path == "/old-removed":
                 msg, err = self.app.removed_action(form)
+            elif path == "/email":
+                msg, err = self.app.email_action(form)
+            elif path == "/email-again":
+                msg, err = self.app.email_again_action(form)
             elif path == "/limit":
                 msg, err = self.app.limit_action(form)
             elif path == "/queue-skipped":

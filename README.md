@@ -11,6 +11,8 @@ systemd timer checks the recordings folder. For each finished recording it:
 2. **Prepends** a branded intro clip.
 3. **Applies** a fixed colour correction and loudness normalisation (ffmpeg).
 4. **Uploads** to YouTube as **public**, titled from the date.
+5. **Emails the link** (if set up) to you and the church office, asking for it
+   to go in the eblast.
 
 ## The hard part: where does the service start?
 
@@ -92,6 +94,25 @@ normalisation. Only the trim varies.
   stops a mass re-upload if the state file is ever lost. Queue one from the
   dashboard to make it available for processing.
 
+## Email when a service is uploaded
+
+Set it up on the dashboard's **System** page, under *Email when a service is
+uploaded*: who to send to (one address per line, such as yourself and the
+church office), the From address, the mail server and its sign-in, and the
+wording. **Save and send a test** sends a sample to everyone on the list.
+For Gmail, use `smtp.gmail.com`, port 587, STARTTLS, and an
+[app password](https://myaccount.google.com/apppasswords), not the account
+password.
+
+- The settings live in `email.json` next to the state file, readable only by
+  the service account, because they include the mail password. The page never
+  shows the password; leave the field blank to keep it. Changing them needs a
+  dashboard password (`WEB_PASSWORD`).
+- One email per video. A corrected re-upload has a new link, so it sends again
+  and says which link it replaces.
+- A failed email never holds up an upload. It's logged and shown on the
+  recording's page, with a button to send it again.
+
 ## Public site and the YouTube API audit
 
 YouTube restricts uploads from API projects it hasn't audited to **private**,
@@ -137,6 +158,7 @@ src/service_upload/
   state.py       per-file stage tracking (atomic JSON)
   render.py      ffmpeg command (trim, intro, eq, loudnorm)
   upload.py      YouTube resumable upload (public)
+  notify.py      email with the new video's link (set up on the dashboard)
   pipeline.py    one pass over the watch folder
   history.py     run history for the dashboard (SQLite next to state.json)
   checks.py      health checks shared by `check` and the dashboard
