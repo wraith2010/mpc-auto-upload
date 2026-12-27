@@ -10,6 +10,8 @@ Type=oneshot
 User=svcupload
 Group=svcupload
 Environment=SERVICE_UPLOAD_CONFIG=/etc/service-upload/config.yaml
+# ANTHROPIC_API_KEY=... here works as well as the key under Shorts settings.
+EnvironmentFile=-/etc/service-upload/env
 # The speech model is large and replaceable: keep it off the backed-up root disk.
 Environment=HF_HOME=/srv/video/shorts/models
 ExecStart=/opt/service-upload/venv/bin/service-upload shorts

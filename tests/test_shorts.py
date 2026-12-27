@@ -7,6 +7,7 @@ import json
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -286,6 +287,12 @@ def test_edit_during_a_render_is_rendered_again(env):
     deps.render = render_then_edit
     shorts.publish(h.cfg, deps)
     assert get(h.cfg, short_id)["status"] == "render"
+
+
+def test_the_shorts_job_reads_the_same_environment_file_as_the_dashboard():
+    units = Path(__file__).parents[1] / "systemd"
+    for unit in ("service-upload-web.service", "service-upload-shorts.service"):
+        assert "EnvironmentFile=-/etc/service-upload/env" in (units / unit).read_text(encoding="utf-8")
 
 
 # --- choosing clips, framing, captions -------------------------------------
