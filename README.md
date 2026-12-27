@@ -94,6 +94,58 @@ normalisation. Only the trim varies.
   stops a mass re-upload if the state file is ever lost. Queue one from the
   dashboard to make it available for processing.
 
+## Shorts
+
+Short vertical clips, each approved by a person before it's published.
+
+**From services.** After a service is uploaded, `service-upload shorts` (every
+30 minutes) makes a few drafts from the original recording:
+
+1. It transcribes the recording on this server (faster-whisper; the model,
+   about 500 MB, is downloaded the first time).
+2. It sends the **transcript text** to Anthropic's API, where Claude picks
+   moments of about 25–35 seconds. Prayer requests, names, announcements and
+   music are to be left out, but check each clip.
+3. It cuts each one, crops it to 1080x1920 following the speaker, burns in
+   captions and adds an ending card.
+
+Recordings uploaded before shorts were switched on have a **Make shorts**
+button. The recording has to still be in the watch folder. Making shorts again
+replaces that recording's unapproved drafts.
+
+It needs an Anthropic API key, added under **Settings** on the Shorts page
+(billed per use; well under a dollar a service). Until there is one, nothing is
+made. Transcribing is slow: expect an hour or more per service, at low priority.
+
+**Finished shorts** made elsewhere are added on the same page: a vertical mp4
+of up to 3 minutes. The file is published exactly as it is.
+
+**Reviewing.** Watch a draft, edit its title and description, and press
+**Publish** (twice, to confirm). For clips cut from a service you can also move
+the start and end, or change the framing, and render it again. An approval
+covers the exact file you watched. Approved shorts are uploaded by
+`service-upload publish`, straight away or at its next run (every 5 minutes).
+They are public at once and count toward the daily upload limit. A failed
+upload goes back to being a draft rather than retrying by itself: check YouTube
+Studio, then publish again. No email is sent for shorts.
+
+**Media.** The Media page holds files for shorts: an ending card (image or
+clip), a logo, or finished clips to use as shorts. Choose the card and logo
+under the Shorts page's settings. The files live in `/srv/video/media`, and
+shorts in `/srv/video/shorts`; that mount isn't backed up.
+
+The Shorts and Media pages can only change things when the dashboard has a
+password (`WEB_PASSWORD`).
+
+```bash
+journalctl -u service-upload-shorts -e     # making drafts
+journalctl -u service-upload-publish -e    # rendering edits and publishing
+systemctl disable --now service-upload-shorts.timer   # stop making drafts
+```
+
+The face detection model in `src/service_upload/models/` is YuNet from the
+[OpenCV Zoo](https://github.com/opencv/opencv_zoo) (MIT licence).
+
 ## Email when a service is uploaded
 
 Set it up on the dashboard's **System** page, under *Email when a service is
@@ -163,9 +215,15 @@ src/service_upload/
   history.py     run history for the dashboard (SQLite next to state.json)
   checks.py      health checks shared by `check` and the dashboard
   web.py         the dashboard (`service-upload web`)
+  web_shorts.py  its Shorts and Media pages (web_common.py: shared HTML helpers)
+  shorts.py      making, reviewing and publishing shorts
+  transcribe.py, suggest.py, reframe.py, shortrender.py
+                 speech to text, choosing clips, following the speaker, cutting
+  shorts_store.py, media.py
+                 shorts state and settings; the media folder
   cli.py         `service-upload` entry point
   authorize.py   `service-upload-authorize` (one-time, on a desktop)
-systemd/         service + 15-minute timer, dashboard service, auto-deploy timer
+systemd/         upload, shorts, publish and auto-deploy timers; dashboard service
 deploy/          install.sh, auto-deploy.sh + ci_status.py, polkit rule for Run now
 docs/            lxc-spec.md: container spec and reasoning
 tests/           pytest suite (synthetic audio; no real recordings)
@@ -359,8 +417,8 @@ on a public repo) isn't needed.
 - **Only passing commits deploy.** The gate is every check run whose name
   starts with `test` ([.github/workflows/test.yml](.github/workflows/test.yml)).
   Keep new CI jobs named `test (...)` or they won't hold a deploy back.
-- **Never mid-render.** It takes the same lock as a pipeline run, so it waits
-  for a render or upload to finish.
+- **Never mid-render.** It takes the same locks as a pipeline run and the shorts
+  jobs, so it waits for a render or upload to finish.
 - **Never during the service.** No deploys Sunday 07:00–14:00 local time.
 - **Rolls back.** If `install.sh` or the smoke test fails, the previous commit
   is reinstalled and the failed one is skipped until a newer commit arrives.
@@ -409,7 +467,8 @@ Or use the form on the dashboard's Overview page. It's processed on the
 next timer run. A recording that fails 3 times in a row (render or upload)
 is also held.
 
-**After each upload**, check the video on YouTube: it is already public.
+**After each service upload**, check the video on YouTube: it is already public.
+(Shorts are different: they wait for your approval.)
 
 **Disk.** Renders are deleted after upload. Originals stay on the NAS,
 untouched; clean them up there whenever you like (the uploader won't mind

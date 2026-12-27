@@ -1,0 +1,25 @@
+[Unit]
+Description=Render edited shorts and upload the approved ones (public)
+Documentation=file:///opt/service-upload/README.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/srv/video
+
+[Service]
+Type=oneshot
+User=svcupload
+Group=svcupload
+Environment=SERVICE_UPLOAD_CONFIG=/etc/service-upload/config.yaml
+Environment=HF_HOME=/srv/video/shorts/models
+ExecStart=/opt/service-upload/venv/bin/service-upload publish
+TimeoutStartSec=2h
+Nice=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/service-upload -/srv/video/shorts
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

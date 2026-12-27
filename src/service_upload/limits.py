@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import Config
+from .shorts_store import published_times
 from .state import StateStore
 
 YOUTUBE_MAX = 100  # YouTube's own default cap on API uploads per project per day
@@ -57,12 +58,13 @@ def set_override(cfg: Config, limit: int | None, now: float | None = None) -> No
     tmp.replace(path)
 
 
-def uploads_today(store: StateStore, now: float | None = None) -> int:
+def uploads_today(store: StateStore, now: float | None = None, shorts: list[float] | None = None) -> int:
     midnight = _now(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     # Videos since replaced by a re-upload used up the quota too.
     uploads = (v for _, rec in store.items() for v in (rec, *(rec.get("replaced") or [])))
-    return sum(1 for v in uploads if (v.get("uploaded_at") or 0) >= midnight)
+    times = [v.get("uploaded_at") or 0 for v in uploads] + list(shorts or [])
+    return sum(1 for t in times if t >= midnight)
 
 
 def uploads_left(cfg: Config, store: StateStore, now: float | None = None) -> int:
-    return max(0, limit_today(cfg, now) - uploads_today(store, now))
+    return max(0, limit_today(cfg, now) - uploads_today(store, now, published_times(cfg)))

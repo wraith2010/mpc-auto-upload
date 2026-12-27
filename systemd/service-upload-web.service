@@ -18,11 +18,12 @@ RestartSec=5
 # Hardening. It only reads the recordings. Releasing a held recording writes
 # state.json and history.db, and uploading client_secrets.json/token.json writes
 # them, all in the state directory; uploading intro.mp4 writes the assets folder.
+# The Shorts and Media pages write their own two folders.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/var/lib/service-upload -/srv/video/assets
+ReadWritePaths=/var/lib/service-upload -/srv/video/assets -/srv/video/media -/srv/video/shorts
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes

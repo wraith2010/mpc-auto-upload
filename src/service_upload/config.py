@@ -28,7 +28,7 @@ class ConfigError(ValueError):
     pass
 
 
-OPTIONAL_PATHS = ("preroll_reference", "done_dir")
+OPTIONAL_PATHS = ("preroll_reference", "done_dir", "media_dir", "shorts_dir")
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,10 @@ class Paths:
     preroll_reference: Path | None = None
     # No longer used: originals stay where OBS put them. Accepted so older configs still load.
     done_dir: Path | None = None
+    # Ending cards, logos and clips for shorts, and the shorts themselves. Unset:
+    # "media" and "shorts" next to the folder the intro is in.
+    media_dir: Path | None = None
+    shorts_dir: Path | None = None
 
 
 @dataclass(frozen=True)

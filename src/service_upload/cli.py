@@ -29,6 +29,28 @@ def _cmd_run(cfg, args) -> int:
     return 1 if any(o.error for o in outcomes) else 0
 
 
+def _cmd_shorts(cfg, args) -> int:
+    from .shorts import make
+    from .shorts_store import Busy
+
+    try:
+        return 1 if make(cfg) else 0
+    except Busy as exc:
+        print(exc)
+        return 0
+
+
+def _cmd_publish(cfg, args) -> int:
+    from .shorts import publish
+    from .shorts_store import Busy
+
+    try:
+        return 1 if publish(cfg) else 0
+    except Busy as exc:
+        print(exc)
+        return 0
+
+
 def _cmd_check(cfg, args) -> int:
     from .checks import health_checks
 
@@ -84,6 +106,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("run", help="process the watch folder once (what the systemd timer runs)").set_defaults(
         func=_cmd_run
     )
+    sub.add_parser("shorts", help="make draft shorts from uploaded services").set_defaults(func=_cmd_shorts)
+    sub.add_parser("publish", help="render edited shorts and upload the approved ones").set_defaults(func=_cmd_publish)
     sub.add_parser("check", help="verify tools, paths and credentials are in place").set_defaults(func=_cmd_check)
     sub.add_parser("status", help="list recordings and their stages").set_defaults(func=_cmd_status)
 

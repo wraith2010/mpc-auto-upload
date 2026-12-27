@@ -1,0 +1,28 @@
+[Unit]
+Description=Make draft shorts from uploaded services (publishes nothing)
+Documentation=file:///opt/service-upload/README.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/srv/video /mnt/mpcstream
+
+[Service]
+Type=oneshot
+User=svcupload
+Group=svcupload
+Environment=SERVICE_UPLOAD_CONFIG=/etc/service-upload/config.yaml
+# The speech model is large and replaceable: keep it off the backed-up root disk.
+Environment=HF_HOME=/srv/video/shorts/models
+ExecStart=/opt/service-upload/venv/bin/service-upload shorts
+# Transcribing a service on a low-priority container can take hours.
+TimeoutStartSec=8h
+Nice=10
+CPUWeight=50
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/service-upload -/srv/video/shorts
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

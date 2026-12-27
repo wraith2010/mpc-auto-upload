@@ -16,6 +16,9 @@ paths:
   # only to pin detection to an exact file of the loop.
   # preroll_reference: /PATH/TO/video/assets/preroll.mp4
   state_file: /PATH/TO/state/state.json       # keep on backed-up storage, NOT the scratch mount
+  # Optional. Shorts and their media folder; unset, "media" and "shorts" beside the intro's folder.
+  # media_dir: /PATH/TO/video/media
+  # shorts_dir: /PATH/TO/video/shorts
 
 youtube:
   client_secrets: /PATH/TO/state/client_secrets.json

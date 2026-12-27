@@ -1,0 +1,10 @@
+[Unit]
+Description=Look for services that need shorts every 30 minutes
+
+[Timer]
+OnCalendar=*:7/30
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target

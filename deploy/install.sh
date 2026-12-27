@@ -50,7 +50,7 @@ hung_help() {
 log "Installing OS packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q --no-install-recommends ffmpeg python3 python3-venv ca-certificates git
+apt-get install -y -q --no-install-recommends ffmpeg python3 python3-venv ca-certificates git fonts-dejavu-core
 
 log "Service account: $SERVICE_USER"
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
@@ -69,7 +69,7 @@ else
     if ! is_mount "$VIDEO_ROOT"; then
         warn "$VIDEO_ROOT is not a mountpoint. It should be the backup=0 data mount (see docs/lxc-spec.md)."
     fi
-    for d in work assets; do
+    for d in work assets media shorts; do
         if ! timeout -k 5 "$PROBE_SECONDS" install -d -m 0775 -o "$SERVICE_USER" -g "$SERVICE_USER" "$VIDEO_ROOT/$d"; then
             warn "could not create/chown $VIDEO_ROOT/$d (on an unprivileged CT, fix ownership from the host with the mapped uid)"
         fi
@@ -136,14 +136,22 @@ else
 fi
 
 log "systemd units"
+# The shorts timers are turned on once, when first installed; after that they're yours.
+new_shorts=0
+[[ -f /etc/systemd/system/service-upload-publish.timer ]] || new_shorts=1
 install -m 0644 "$REPO_DIR/systemd/service-upload.service" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload.timer" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload-web.service" /etc/systemd/system/
+install -m 0644 "$REPO_DIR/systemd/service-upload-shorts.service" /etc/systemd/system/
+install -m 0644 "$REPO_DIR/systemd/service-upload-shorts.timer" /etc/systemd/system/
+install -m 0644 "$REPO_DIR/systemd/service-upload-publish.service" /etc/systemd/system/
+install -m 0644 "$REPO_DIR/systemd/service-upload-publish.timer" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload-deploy.service" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload-deploy.timer" /etc/systemd/system/
 install -d -m 0755 "$INSTALL_DIR/bin"
 install -m 0755 "$REPO_DIR/deploy/auto-deploy.sh" "$INSTALL_DIR/bin/auto-deploy"
-for unit in service-upload.service service-upload-web.service; do
+for unit in service-upload.service service-upload-web.service service-upload-shorts.service \
+    service-upload-publish.service; do
     if [[ "$VIDEO_ROOT" != /srv/video || "$STATE_DIR" != /var/lib/service-upload ||
           "$WATCH_DIR" != /mnt/mpcstream ]]; then
         sed -i -e "s#/srv/video#${VIDEO_ROOT}#g" -e "s#/var/lib/service-upload#${STATE_DIR}#g" \
@@ -155,6 +163,11 @@ for unit in service-upload.service service-upload-web.service; do
     fi
 done
 systemctl daemon-reload
+
+if ((new_shorts)); then
+    systemctl enable --now service-upload-shorts.timer service-upload-publish.timer
+    log "  shorts jobs on: nothing is published until someone approves it on the dashboard"
+fi
 
 log "Dashboard"
 if [[ ! -f "$CONFIG_DIR/env" ]]; then
