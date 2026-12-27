@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import base64
 import hmac
-import html
 import json
 import logging
 import os
@@ -32,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from . import __version__, limits, notify
+from . import __version__, limits, media, notify, shorts
 from . import files as files_mod
 from .checks import health_checks
 from .config import Config
@@ -50,8 +49,12 @@ from .pipeline import (
     request_one,
     reupload,
 )
+from .shorts_store import load as load_shorts
+from .shorts_store import published_times
 from .state import Stage, StateStore
 from .upload import make_title
+from .web_common import badge, e, empty, flash, head, icon, parse_trim, rec_url, size, studio_url, when
+from .web_shorts import ShortsPages
 
 log = logging.getLogger("service_upload.web")
 
@@ -80,17 +83,6 @@ MAX_BODY = 16 * 1024
 
 
 # ------------------------------------------------------------------ helpers
-def e(v) -> str:
-    return "" if v is None else html.escape(str(v), quote=True)
-
-
-def when(ts: float | None) -> str:
-    """A timestamp the page's script turns into local time + 'x min ago'."""
-    if not ts:
-        return "<span class=dim>–</span>"
-    return f'<time data-ts="{ts:.0f}">{time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))}</time>'
-
-
 def duration(a: float | None, b: float | None) -> str:
     if not (a and b):
         return "–"
@@ -98,18 +90,6 @@ def duration(a: float | None, b: float | None) -> str:
     if s >= 3600:
         return f"{s // 3600}h {s % 3600 // 60:02d}m"
     return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
-
-
-def size(n: int | None) -> str:
-    if not n:
-        return "–"
-    if n >= 1 << 40:
-        return f"{n / (1 << 40):.2f} TB"
-    if n >= 1 << 30:
-        return f"{n / (1 << 30):.1f} GB"
-    if n >= 1 << 20:
-        return f"{n / (1 << 20):.0f} MB"
-    return f"{n / 1024:.0f} KB"
 
 
 def iso_ts(v: str | None) -> float | None:
@@ -121,39 +101,6 @@ def iso_ts(v: str | None) -> float | None:
         return None
 
 
-def studio_url(video_id: str) -> str:
-    return f"https://studio.youtube.com/video/{quote(video_id)}/edit"
-
-
-def parse_trim(text: str) -> float:
-    """'13:58' -> 838, '1:02:05' -> 3725, '838' -> 838."""
-    text = text.strip()
-    if not re.fullmatch(r"\d+(\.\d+)?|\d+:\d{1,2}(:\d{1,2})?", text):
-        raise ValueError(f"'{text}' isn't a time: use seconds (838) or minutes:seconds (13:58)")
-    parts = [float(p) for p in text.split(":")]
-    secs = 0.0
-    for p in parts:
-        secs = secs * 60 + p
-    return secs
-
-
-def rec_url(name: str) -> str:
-    return "/recording?" + urlencode({"name": name}, quote_via=quote)
-
-
-EVENT_CLASS = {
-    "new": "info",
-    "held": "warn",
-    "rendered": "info",
-    "uploaded": "ok",
-    "done": "muted",
-    "error": "bad",
-    "released": "info",
-    "reupload": "info",
-    "skipped": "muted",
-    "emailed": "ok",
-    "email failed": "bad",
-}
 STAGE_STYLE = {  # stage -> (label, badge class)
     "new": ("new", "info"),
     "seen": ("waiting", "info"),
@@ -167,10 +114,6 @@ STAGE_STYLE = {  # stage -> (label, badge class)
 }
 TRIM_LABEL = {"audio": "audio", "clock": "clock fallback", "manual": "manual", "none": "no trim"}
 TRIM_CLASS = {"audio": "ok", "clock": "warn", "manual": "info", "none": "muted"}
-
-
-def badge(text: str, cls: str | None = None, label: str | None = None) -> str:
-    return f'<span class="badge {cls or EVENT_CLASS.get(text, "muted")}">{e(label or text)}</span>'
 
 
 def systemd_state() -> dict[str, dict[str, str]]:
@@ -393,36 +336,6 @@ def video_cell(rec: dict) -> str:
     return f'<a href="{e(studio_url(vid))}" target=_blank rel=noopener>{e(vid)}</a>'
 
 
-# -------------------------------------------------------------------- icons
-def icon(name: str, cls: str = "ic") -> str:
-    paths = {
-        "overview": '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>'
-        '<rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
-        "video": '<rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-3v10l-6-3"/>',
-        "runs": '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
-        "logs": '<path d="M4 6h16M4 12h16M4 18h10"/>',
-        "system": '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/>'
-        '<path d="M7 7.5h.01M7 16.5h.01"/>',
-        "upload": '<path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>',
-        "calendar": '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
-        "wave": '<path d="M2 12h2l2-6 3 12 3-9 2 6 2-3h6"/>',
-        "pending": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
-        "play": '<path d="M7 4.5v15l12-7.5z" fill="currentColor"/>',
-        "check": '<path d="M20 6 9 17l-5-5"/>',
-        "alert": '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9'
-        'a2 2 0 0 0-3.4 0z"/>',
-        "arrow": '<path d="M5 12h14M13 6l6 6-6 6"/>',
-        "retry": '<path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/>'
-        '<path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 21v-5h5"/>',
-        "terminal": '<path d="m4 17 6-6-6-6M12 19h8"/>',
-        "external": '<path d="M14 4h6v6M20 4l-9 9"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/>',
-    }
-    return (
-        f'<svg class="{cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
-        f'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{paths[name]}</svg>'
-    )
-
-
 # ------------------------------------------------------------------- layout
 # Same tile as plex-filer's (violet-to-pink rounded square), with an upload arrow.
 FAVICON = (
@@ -542,8 +455,15 @@ border-radius:var(--radius);box-shadow:var(--shadow);padding:16px 18px}
 border-top:1px solid var(--line)}
 .fc-foot .meta{color:var(--muted);font-size:12.5px;white-space:nowrap}
 .fc form{margin:0}
-.fc label.btn{cursor:pointer;position:relative}
-.fc label.btn input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;font-size:0}
+.files.shorts{grid-template-columns:repeat(auto-fill,minmax(300px,1fr));align-items:start}
+.short video,.short img{width:100%;height:420px;object-fit:contain;background:#000;border-radius:9px}
+.short .fc-top .meta{color:var(--muted);font-size:12.5px;word-break:break-word}
+.short form{display:flex;flex-direction:column;gap:8px}.short .acts{display:flex;flex-wrap:wrap;gap:8px}
+.short .alert{margin:0}.short summary{cursor:pointer;color:var(--muted);font-size:13px;margin-bottom:8px}
+.trim{display:grid;grid-template-columns:1fr 1fr;gap:8px}.trim label{display:flex;flex-direction:column;color:var(--muted);font-size:12.5px}
+.fc label.btn,label.btn.pick{cursor:pointer;position:relative}
+label.btn.pick.busy{pointer-events:none;opacity:.75}
+.fc label.btn input,label.btn.pick input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;font-size:0}
 .fc label.btn:focus-within{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 35%,transparent)}
 .fc label.btn.busy{pointer-events:none;opacity:.75}
 .note{color:var(--muted);font-size:13px;margin-top:2px}
@@ -719,8 +639,9 @@ document.addEventListener('submit',async ev=>{
  const f=ev.target;if(!f.matches('form[data-async]'))return;
  ev.preventDefault();
  const btn=ev.submitter||$('button',f);
- if(f.dataset.confirm&&!btn.classList.contains('armed')){
-  btn.classList.add('armed');btn.dataset.label=btn.innerHTML;btn.innerHTML=esc(f.dataset.confirm);
+ const ask=btn.dataset.confirm||f.dataset.confirm;
+ if(ask&&!btn.classList.contains('armed')){
+  btn.classList.add('armed');btn.dataset.label=btn.innerHTML;btn.innerHTML=esc(ask);
   clearTimeout(btn._t);btn._t=setTimeout(()=>{btn.classList.remove('armed');btn.innerHTML=btn.dataset.label;},4000);return;}
  clearTimeout(btn._t);
  const scope=f.closest('[data-item]')||f;
@@ -755,7 +676,7 @@ document.addEventListener('change',ev=>{
  lbl.classList.add('busy');inp.disabled=true;t.innerHTML='<span class="spin"></span>Uploading…';progress(true);
  const done=r=>{progress(false);lbl.classList.remove('busy');inp.disabled=false;t.innerHTML=label;reset();
   if(r.err){toast('bad',r.err);return;}toast('ok',r.msg);setTimeout(()=>location.reload(),1200);};
- const x=new XMLHttpRequest();x.open('POST',f.getAttribute('action'));
+ const x=new XMLHttpRequest();x.open('POST',f.getAttribute('action')+(f.dataset.named!==undefined?'?name='+encodeURIComponent(file.name):''));
  x.setRequestHeader('Accept','application/json');x.setRequestHeader('Content-Type','application/octet-stream');
  x.upload.onprogress=e=>{if(e.lengthComputable)t.innerHTML=`<span class="spin"></span>${Math.round(e.loaded/e.total*100)}%`;};
  x.onload=()=>{let r;try{r=JSON.parse(x.responseText);}catch(e){r={err:x.status===401?'Your login expired: reload the page.':`The dashboard answered ${x.status}: ${x.responseText.slice(0,200)}`};}done(r);};
@@ -814,25 +735,6 @@ if($('#live[data-live]')){setInterval(refreshLive,5000);document.addEventListene
 """
 
 
-def flash(q: dict[str, str]) -> str:
-    out = ""
-    if q.get("msg"):
-        out += f"<div hidden data-flash=ok>{e(q['msg'])}</div>"
-    if q.get("err"):
-        out += f"<div hidden data-flash=bad>{e(q['err'])}</div>"
-    return out
-
-
-def empty(text: str, ok: bool = True, small: bool = False) -> str:
-    ic = icon("check") if ok else ""
-    return f'<div class="empty{" small" if small else ""}">{ic}<div>{text}</div></div>'
-
-
-def head(title: str, sub: str = "", right: str = "") -> str:
-    subp = f"<p class=sub>{sub}</p>" if sub else ""
-    return f"<div class=head><div><h1>{title}</h1>{subp}</div><div class=toolbar>{right}</div></div>"
-
-
 def stat(k: str, v, s: str = "", href: str | None = None, ic: str = "", cls: str = "", small: bool = False) -> str:
     tag, attr = ("a", f' href="{e(href)}"') if href else ("div", "")
     vcls = "v sm" if small else "v"
@@ -843,7 +745,7 @@ def stat(k: str, v, s: str = "", href: str | None = None, ic: str = "", cls: str
 
 
 # ---------------------------------------------------------------- the app
-class App:
+class App(ShortsPages):
     def __init__(self, cfg: Config, password: str | None = None):
         self.cfg = cfg
         self.password = password
@@ -933,9 +835,12 @@ class App:
 
     def page(self, title: str, body: str, active: str = "", status: dict | None = None) -> str:
         status = status or self.status()
+        drafts = self.pending_shorts()
         tabs = [
             ("/", "Overview", "overview"),
             ("/recordings", "Recordings", "video"),
+            ("/shorts", "Shorts", "short"),
+            ("/media", "Media", "media"),
             ("/runs", "Runs", "runs"),
             ("/logs", "Logs", "logs"),
             ("/system", "System", "system"),
@@ -947,6 +852,7 @@ class App:
                 if i == "video"
                 else ""
             )
+            + (f'<span class=count data-n="{drafts}">{drafts}</span>' if i == "short" else "")
             + "</a>"
             for h, t, i in tabs
         )
@@ -1212,6 +1118,7 @@ class App:
 
     def recordings_table(self, rows: list[dict]) -> str:
         out = []
+        jobs = load_shorts(self.cfg)["jobs"]
         for r in rows:
             rec = r["rec"]
             label, cls = STAGE_STYLE[r["display"]]
@@ -1229,7 +1136,7 @@ class App:
                 f"<td class=nowrap>{trim_cell(rec)}</td>"
                 f"<td class=nowrap>{video_cell(rec)}</td>"
                 f"<td class='num muted nowrap'>{size(r['size'])}</td>"
-                f"<td class=nowrap><div class=acts>{self.queue_form(r)}{self.process_form(r)}{fix}</div></td></tr>"
+                f"<td class=nowrap><div class=acts>{self.queue_form(r)}{self.process_form(r)}{self.make_button(r, jobs)}{fix}</div></td></tr>"
             )
         return (
             "<div class='panel scroll'><table><thead><tr><th>Recorded</th><th>Stage</th><th>Recording</th>"
@@ -1240,7 +1147,8 @@ class App:
 
     def limit_card(self) -> str:
         cfg = self.cfg
-        used, limit, over = limits.uploads_today(self.store()), limits.limit_today(cfg), limits.override(cfg)
+        used = limits.uploads_today(self.store(), shorts=published_times(cfg))
+        limit, over = limits.limit_today(cfg), limits.override(cfg)
         sub = (
             f"Changed for today only: goes back to {cfg.youtube.daily_limit} at midnight."
             if over is not None
@@ -1385,7 +1293,8 @@ class App:
             head(
                 e(name),
                 f"in <span class=path>{e(where.as_posix())}/</span>",
-                f'{self.queue_form(r)}{self.process_form(r)}<a href="/recordings">← All recordings</a>',
+                f"{self.queue_form(r)}{self.process_form(r)}{self.make_button(r, load_shorts(self.cfg)['jobs'])}"
+                '<a href="/recordings">← All recordings</a>',
             ),
         ]
         body.append(self.old_video_alerts(r))
@@ -2145,6 +2054,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/recording":
                 out = app.recording_page(q.get("name", ""), q)
                 return self._send(200, out) if out else self._not_found("No such recording")
+            if path == "/shorts":
+                return self._send(200, app.shorts_page(q))
+            if path == "/media":
+                return self._send(200, app.media_page(q))
+            if path == "/short-file":
+                short_id = q.get("id", "")
+                known = short_id in load_shorts(app.cfg)["shorts"]
+                return self._file(shorts.file_of(app.cfg, short_id) if known else None, "video/mp4")
+            if path == "/media-file":
+                found = media.find(app.cfg, q.get("name", ""))
+                return self._file(found, media.TYPES[found.suffix.lower()] if found else "")
             if path == "/runs":
                 return self._send(200, app.runs_page(q))
             if path.startswith("/runs/") and path[6:].isdigit():
@@ -2184,12 +2104,69 @@ class Handler(BaseHTTPRequestHandler):
             msg, err = "", f"Unexpected error: {ex}"
         self._json({"ok": not err, "msg": msg, "err": err}, 200)
 
+    def _upload_named(self, receive, length: int) -> None:
+        """A finished short or a media file: ``?name=`` says what it's called."""
+        self.close_connection = True
+        if not self._guard():
+            return
+        if not self._same_origin():
+            return self._send(403, "Cross-site request refused", "text/plain")
+        if not self.app.password:
+            return self._json({"ok": False, "msg": "", "err": "Set a dashboard password (WEB_PASSWORD) first."}, 403)
+        if not 0 < length <= media.MAX_BYTES:
+            return self._json({"ok": False, "msg": "", "err": "That file is empty or too large."}, 413)
+        _, q = self._query()
+        msg, err = "", ""
+        try:
+            msg = receive(q.get("name", ""), self.rfile, length)
+        except ValueError as ex:
+            err = f"Not added: {ex}"
+        except Exception as ex:
+            log.exception("error handling %s", self.path)
+            err = f"Unexpected error: {ex}"
+        self._json({"ok": not err, "msg": msg, "err": err}, 200)
+
+    def _file(self, path: Path | None, ctype: str) -> None:
+        """A video or image, honouring Range so the browser's player can seek."""
+        if path is None or not path.is_file():
+            return self._send(404, "Not found", "text/plain")
+        total = path.stat().st_size
+        start, end, status = 0, total - 1, 200
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+        if m and (m[1] or m[2]):
+            if m[1]:
+                start, end = int(m[1]), min(int(m[2]) if m[2] else end, end)
+            else:
+                start = max(0, total - int(m[2]))
+            if start > end:
+                return self._send(416, "", headers={"Content-Range": f"bytes */{total}"})
+            status = 206
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(max(0, end - start + 1)))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        self.send_header("Cache-Control", "private, no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        with suppress(ConnectionError), open(path, "rb") as fh:  # the player drops connections when seeking
+            fh.seek(start)
+            left = end - start + 1
+            while left > 0 and (chunk := fh.read(min(64 * 1024, left))):
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
     def do_POST(self) -> None:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
         path, _ = self._query()
+        if path == "/upload-short":
+            return self._upload_named(self.app.upload_short, length)
+        if path == "/upload-media":
+            return self._upload_named(self.app.upload_media, length)
         if path.startswith("/upload/"):
             return self._upload(path[len("/upload/") :], length)
         if not 0 <= length <= MAX_BODY:
@@ -2226,6 +2203,8 @@ class Handler(BaseHTTPRequestHandler):
                 msg, err = self.app.queue_action()
             elif path == "/queue":
                 msg, err = self.app.queue_action(form.get("name", ""))
+            elif path in ("/short", "/make-shorts", "/shorts-settings", "/media"):
+                msg, err = self.app.shorts_post(path, form)
             elif path == "/run-now":
                 msg, err = self.app.run_now()
             else:

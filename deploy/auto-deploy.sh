@@ -98,6 +98,17 @@ main() {
         record busy "a pipeline run is in progress; will deploy $(describe "$target") after it" target="$target"
         return 0
     fi
+    # Nor while shorts are being made or published.
+    local job fd
+    for job in make publish; do
+        local lock=$STATE_DIR/shorts-$job.lock
+        [[ -e $lock ]] || install -m 0644 -o "$SERVICE_USER" -g "$SERVICE_USER" /dev/null "$lock"
+        exec {fd}<"$lock"
+        if ! flock -n "$fd"; then
+            record busy "shorts are being worked on; will deploy $(describe "$target") after" target="$target"
+            return 0
+        fi
+    done
 
     record deploying "deploying $(describe "$target")" target="$target" previous="$current"
     : >"$LOG_FILE"

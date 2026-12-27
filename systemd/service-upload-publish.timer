@@ -1,0 +1,9 @@
+[Unit]
+Description=Publish approved shorts that are waiting, every 5 minutes
+
+[Timer]
+OnCalendar=*:3/5
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -15,6 +15,10 @@ dependencies = [
     "google-auth>=2.20",
     "google-auth-httplib2>=0.1",
     "google-auth-oauthlib>=1.0",
+    # Shorts: choosing clips, finding the speaker, captions.
+    "anthropic>=1.0",
+    "opencv-python-headless>=4.8,<5",
+    "faster-whisper>=1.1",
 ]
 
 [project.optional-dependencies]
@@ -35,6 +39,9 @@ service-upload-authorize = "service_upload.authorize:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+service_upload = ["models/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
@@ -54,3 +61,5 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 # Inline CSS/JS and SVG path strings: wrapping them hurts more than it helps.
 "src/service_upload/web.py" = ["E501"]
+"src/service_upload/web_common.py" = ["E501"]
+"src/service_upload/web_shorts.py" = ["E501"]
