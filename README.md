@@ -114,7 +114,9 @@ button. The recording has to still be in the watch folder. Making shorts again
 replaces that recording's unapproved drafts.
 
 It needs an Anthropic API key, added under **Settings** on the Shorts page
-(billed per use; well under a dollar a service). Until there is one, nothing is
+(billed per use; well under a dollar a service), or as `ANTHROPIC_API_KEY=...` in
+`/etc/service-upload/env` (then `systemctl restart service-upload-web`). The one
+under Settings wins if both are set. Until there is one, nothing is
 made. Transcribing is slow: expect an hour or more per service, at low priority.
 
 **Finished shorts** made elsewhere are added on the same page: a vertical mp4
