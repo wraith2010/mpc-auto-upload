@@ -11,9 +11,9 @@ import subprocess
 from dataclasses import replace
 from urllib.parse import quote, urlencode
 
-from . import media, shorts
+from . import limits, media, shorts
 from . import shorts_store as st
-from .state import Stage
+from .state import Stage, StateStore
 from .web_common import badge, e, empty, flash, fmt_clock, head, icon, parse_trim, rec_url, size, studio_url, when
 
 log = logging.getLogger("service_upload.web")
@@ -60,6 +60,70 @@ class ShortsPages:
             return sum(1 for s in st.load(self.cfg)["shorts"].values() if s["status"] == "draft")
         except (OSError, ValueError):
             return 0
+
+    def shorts_queue(self) -> list[dict]:
+        """Shorts work that's under way or waiting its turn, for the Overview's queue: what's
+        furthest along first, then recordings still to be made into shorts, oldest request first.
+
+        Drafts aren't in it: they wait for a person, not for a job.
+        """
+        try:
+            data = st.load(self.cfg)
+        except (OSError, ValueError):
+            return []
+        full = not limits.uploads_left(self.cfg, StateStore(self.cfg.paths.state_file))
+        notes = {
+            "publishing": "Uploading to YouTube now.",
+            "approved": "Approved, but today's upload limit is used up: continues after midnight."
+            if full
+            else "Approved: uploads on the next publishing run.",
+            "making": "Rendering now, or next in line.",
+            "render": "Waiting to be rendered again.",
+        }
+        out = []
+        for status, note in notes.items():
+            picked = [(i, s) for i, s in data["shorts"].items() if s["status"] == status]
+            for short_id, s in sorted(picked, key=lambda kv: kv[1].get("created", 0)):
+                file = shorts.file_of(self.cfg, short_id)
+                service = s["source"] == "service"
+                out.append(
+                    {
+                        "title": s["title"],
+                        "href": "/shorts",
+                        "status": SHORT_STATUS[status],
+                        "note": note + (f" From {s['recording']}." if service else ""),
+                        "ts": s.get("created"),
+                        "clip": f"{fmt_clock(s['start'])} to {fmt_clock(s['end'])}" if service else "",
+                        "size": file.stat().st_size if file.is_file() else None,
+                    }
+                )
+        rendering = {s.get("recording") for s in data["shorts"].values() if s["status"] == "making"}
+        has_key = bool(st.load_settings(self.cfg).key)
+        for status in ("working", "queued"):
+            picked = [(n, j) for n, j in data["jobs"].items() if j["status"] == status]
+            for name, job in sorted(picked, key=lambda kv: kv[1].get("queued_at", 0)):
+                if status == "working" and name in rendering:
+                    continue  # its shorts are listed themselves by now
+                if status == "working":
+                    note = "Transcribing the service and choosing clips."
+                elif not has_key:
+                    note = "Waiting for an Anthropic API key: add one on the Shorts page."
+                elif job.get("error"):
+                    note = f"Failed, will be tried again: {job['error']}"
+                else:
+                    note = "Clips are chosen on the next shorts run."
+                out.append(
+                    {
+                        "title": f"Make shorts from {name}",
+                        "href": rec_url(name),
+                        "status": JOB_STATUS[status],
+                        "note": note,
+                        "ts": job.get("queued_at"),
+                        "clip": "",
+                        "size": None,
+                    }
+                )
+        return out
 
     # ---------------------------------------------------------------- pages
     def make_button(self, r: dict, jobs: dict) -> str:

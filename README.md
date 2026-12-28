@@ -339,7 +339,7 @@ to the host mount.
 
 | Page | What's on it |
 |---|---|
-| Overview | Anything that needs you (held recordings, with a form to release them), the queue, last upload, next service, how recent trims were found, errors this week, recent activity |
+| Overview | Anything that needs you (held recordings, with a form to release them), one queue for recordings and shorts, last upload, next service, how recent trims were found, errors this week, recent activity |
 | Recordings | Every recording and its stage; open one for its trim, detection result, YouTube link and full history |
 | Runs | Every timer run that did something, with counts; open one for its events and log |
 | Logs | The last 500 log lines across runs, or only warnings and errors |

@@ -889,6 +889,10 @@ class App(ShortsPages):
 
         attention = [r for r in rows if r["attention"]]
         active = [r for r in rows if r["active"] and not r["attention"]]
+        clips = self.shorts_queue()
+        waiting = _count(active)
+        if clips:
+            waiting["short" if len(clips) == 1 else "shorts"] = len(clips)
         done = sorted(
             (r for r in rows if r["stage"] == "done"),
             key=lambda r: r["rec"].get("uploaded_at") or iso_ts(r["rec"].get("updated")) or 0,
@@ -906,9 +910,9 @@ class App(ShortsPages):
             ),
             stat(
                 "In the queue",
-                len(active),
-                " · ".join(f"{n} {k}" for k, n in _count(active).items()) or "nothing waiting",
-                "/recordings",
+                len(active) + len(clips),
+                " · ".join(f"{n} {k}" for k, n in waiting.items()) or "nothing waiting",
+                "#queue" if active or clips else "/recordings",
                 "pending",
             ),
         ]
@@ -985,8 +989,10 @@ class App(ShortsPages):
             else empty("<b>All clear.</b> Nothing needs you.", small=True)
         )
         body.append("</div>")
-        if active:
-            body.append("<h2>In the queue</h2>" + self.recordings_table(active))
+        if active or clips:
+            body.append(
+                f"<h2 id=queue>In the queue · {len(active) + len(clips)}</h2>" + self.recordings_table(active, clips)
+            )
         body.append("<h2>Errors · last 7 days</h2>")
         if errors:
             body.append(
@@ -1116,7 +1122,8 @@ class App(ShortsPages):
             "Queue</button></form>"
         )
 
-    def recordings_table(self, rows: list[dict]) -> str:
+    def recordings_table(self, rows: list[dict], clips: list[dict] | None = None) -> str:
+        """``clips`` (see shorts_queue) are listed after the recordings, in the same columns."""
         out = []
         jobs = load_shorts(self.cfg)["jobs"]
         for r in rows:
@@ -1138,8 +1145,19 @@ class App(ShortsPages):
                 f"<td class='num muted nowrap'>{size(r['size'])}</td>"
                 f"<td class=nowrap><div class=acts>{self.queue_form(r)}{self.process_form(r)}{self.make_button(r, jobs)}{fix}</div></td></tr>"
             )
+        for c in clips or []:
+            label, cls = c["status"]
+            out.append(
+                f"<tr><td class=when>{when(c['ts'])}</td><td>{badge(label, cls)}</td>"
+                f"<td><a class=fname href='{e(c['href'])}'>{e(c['title'])}</a> "
+                f"<span class=chip>{icon('short')}Shorts</span><div class=note>{e(c['note'])}</div></td>"
+                f"<td class=nowrap>{e(c['clip']) or '<span class=dim>–</span>'}</td><td><span class=dim>–</span></td>"
+                f"<td class='num muted nowrap'>{size(c['size'])}</td>"
+                "<td class=nowrap><div class=acts><a href=/shorts>Open Shorts</a></div></td></tr>"
+            )
+        date, what = ("Date", "Item") if clips else ("Recorded", "Recording")
         return (
-            "<div class='panel scroll'><table><thead><tr><th>Recorded</th><th>Stage</th><th>Recording</th>"
+            f"<div class='panel scroll'><table><thead><tr><th>{date}</th><th>Stage</th><th>{what}</th>"
             "<th>Trim</th><th>YouTube</th><th class=num>Size</th><th></th></tr></thead><tbody>"
             + "".join(out)
             + "</tbody></table></div>"

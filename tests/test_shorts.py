@@ -478,6 +478,37 @@ def test_make_shorts_button_on_previous_uploads(env, serve):
     assert st.load(h.cfg)["jobs"][SUNDAY]["status"] == "queued"
 
 
+def test_overview_queue_lists_recordings_and_shorts_together(env, serve):
+    h, _ = env
+    upload_service(h)
+    server, _ = serve()
+    assert b"In the queue \xc2\xb7" not in server.request("/")[1]
+
+    waiting = "2026-05-24 10-15-00.mp4"
+    h.add(waiting)
+    shorts.request(h.cfg, SUNDAY)
+    draft = add_finished(h.cfg, b"one", "Still a draft.mp4")
+    approved = add_finished(h.cfg, b"two", "Going <up>.mp4")
+    with st.edit(h.cfg) as data:
+        data["shorts"][approved].update(status="approved", title="Going <up>")
+    page = server.request("/")[1].decode()
+    queue = page.split("<h2 id=queue>")[1].split("</table>")[0]
+    assert queue.startswith("In the queue · 3</h2>")
+    # one table: recordings, then shorts being published, then shorts still to be made
+    assert queue.index(waiting) < queue.index("Going &lt;up&gt;") < queue.index(f"Make shorts from {SUNDAY}")
+    assert "Waiting for an Anthropic API key" in queue
+    assert get(h.cfg, draft)["title"] not in queue
+    assert "1 new · 2 shorts" in page
+
+    # once a recording's clips are chosen, they stand in for its job
+    with st.edit(h.cfg) as data:
+        data["jobs"][SUNDAY]["status"] = "working"
+        clip = {"source": "service", "recording": SUNDAY, "start": 100.0, "end": 129.8, "title": "Hope"}
+        data["shorts"]["abc"] = {**clip, "status": "making", "created": 1.0}
+    queue = server.request("/")[1].decode().split("<h2 id=queue>")[1].split("</table>")[0]
+    assert "Hope" in queue and "1:40.0 to 2:09.8" in queue and "Make shorts from" not in queue
+
+
 def test_settings_keep_the_key_and_never_show_it(env, serve):
     h, _ = env
     server, _ = serve()
