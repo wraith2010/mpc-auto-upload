@@ -40,7 +40,7 @@ service-upload-authorize = "service_upload.authorize:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-service_upload = ["models/*"]
+service_upload = ["models/*", "static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

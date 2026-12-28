@@ -235,6 +235,7 @@ src/service_upload/
   history.py     run history for the dashboard (SQLite next to state.json)
   checks.py      health checks shared by `check` and the dashboard
   web.py         the dashboard (`service-upload web`)
+  static/        the dashboard's CSS and JavaScript, put into each page by web.py
   web_shorts.py  its Shorts and Media pages (web_common.py: shared HTML helpers)
   shorts.py      making, reviewing and publishing shorts
   transcribe.py, suggest.py, reframe.py, shortrender.py
