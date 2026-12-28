@@ -164,3 +164,25 @@ def test_failed_render_still_says_why(tmp_path, ffmpeg_exe):
     with pytest.raises(RenderError, match="Invalid data"):
         render(j)
     assert not j.output.exists() and not partial_path(j.output).exists()
+
+
+def test_a_render_that_would_fill_the_disk_is_not_started(tmp_path, monkeypatch):
+    from service_upload import render as mod
+    from service_upload.config import RenderSettings
+
+    source = tmp_path / "in.mp4"
+    source.write_bytes(b"x" * 1000)
+    job = mod.RenderJob(source, tmp_path / "intro.mp4", tmp_path / "work" / "out.mp4", 0.0, RenderSettings())
+    asked, free = [], [mod.KEEP_FREE + 999]
+
+    def usage(folder):
+        asked.append(folder)
+        return type("Usage", (), {"free": free[0]})()
+
+    monkeypatch.setattr(mod.shutil, "disk_usage", usage)
+    monkeypatch.setattr(mod, "_run_ffmpeg", lambda *a: pytest.fail("ffmpeg was started"))
+    with pytest.raises(mod.RenderError, match="not enough room"):
+        mod.render(job)
+    assert asked == [tmp_path / "work"]  # the disk rendered to, not the one with the recordings
+    mod.partial_path(job.output).write_bytes(b"x")  # left by a cut-off render: replaced, so it doesn't count
+    mod.check_space(job)

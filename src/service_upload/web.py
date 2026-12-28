@@ -19,7 +19,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -52,6 +51,7 @@ from .pipeline import (
     reupload,
     settle_upload,
 )
+from .render import disk_usage
 from .shorts_store import load as load_shorts
 from .shorts_store import published_times
 from .state import Stage, StateStore
@@ -1562,23 +1562,8 @@ class App(ShortsPages):
             cards.append(stat("Timer", "unknown", "systemd isn't available here", ic="pending", small=True))
 
         # --- storage
-        try:
-            du = shutil.disk_usage(cfg.paths.watch_dir)
-            pct = du.used / du.total * 100
-            bar_cls = "bad" if pct > 90 else "warn" if pct > 75 else ""
-            cards.append(
-                stat(
-                    "Video storage",
-                    f"{size(du.free)} free",
-                    f"{size(du.used)} of {size(du.total)} used"
-                    f"<div class='bar {bar_cls}'><span style='width:{pct:.0f}%'></span></div>",
-                    ic="system",
-                    cls=bar_cls,
-                    small=True,
-                )
-            )
-        except OSError:
-            cards.append(stat("Video storage", "unavailable", e(str(cfg.paths.watch_dir)), ic="system", small=True))
+        for label, folder in (("Render disk", cfg.paths.work_dir), ("Recordings share", cfg.paths.watch_dir)):
+            cards.append(self.storage_card(label, folder))
 
         # --- credentials
         tok = cfg.youtube.token
@@ -1701,6 +1686,24 @@ class App(ShortsPages):
             + "</dl></div>"
         )
         return self.page("System", "".join(body), "/system")
+
+    @staticmethod
+    def storage_card(label: str, folder: Path) -> str:
+        try:
+            du = disk_usage(folder)
+        except OSError:
+            return stat(label, "unavailable", e(str(folder)), ic="system", cls="bad", small=True)
+        pct = du.used / du.total * 100
+        cls = "bad" if pct > 90 else "warn" if pct > 75 else ""
+        return stat(
+            label,
+            f"{size(du.free)} free",
+            f"{size(du.used)} of {size(du.total)} used"
+            f"<div class='bar {cls}'><span style='width:{pct:.0f}%'></span></div>",
+            ic="system",
+            cls=cls,
+            small=True,
+        )
 
     def files_section(self, units: dict) -> str:
         rows = files_mod.status(self.cfg)

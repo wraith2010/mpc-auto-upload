@@ -22,6 +22,11 @@ FIRST_REPORT_SECONDS = 30
 REPORT_SECONDS = 120
 
 
+# Room to leave on the disk after a render, and the least that counts as healthy between them.
+KEEP_FREE = 2 * 1024**3
+LOW_SPACE = 10 * 1024**3
+
+
 class RenderError(RuntimeError):
     pass
 
@@ -181,10 +186,35 @@ def _run_ffmpeg(cmd: list[str], progress: ProgressLog) -> tuple[int, str]:
         return code, err.read().decode("utf-8", "replace")
 
 
+def disk_usage(folder: Path):
+    """``shutil.disk_usage`` for the disk ``folder`` is on, or will be on once it's made."""
+    while not folder.exists() and folder != folder.parent:
+        folder = folder.parent
+    return shutil.disk_usage(folder)
+
+
+def check_space(job: RenderJob) -> None:
+    """Refuse a render that would probably fill the disk, rather than find out an hour in.
+
+    The recording's own size stands in for the output's, which can't be known beforehand.
+    """
+    free = disk_usage(job.output.parent).free
+    for old in (job.output, partial_path(job.output)):  # about to be replaced
+        if old.is_file():
+            free += old.stat().st_size
+    need = job.source.stat().st_size + KEEP_FREE
+    if free < need:
+        raise RenderError(
+            f"not enough room to render: {free / 1024**3:.1f} GB free on the disk with {job.output.parent}, "
+            f"about {need / 1024**3:.1f} GB needed"
+        )
+
+
 def render(job: RenderJob) -> None:
     """Render to a ``.partial.mp4`` beside the output, then rename atomically,
     so a crash never leaves something that looks like a finished render."""
     job.output.parent.mkdir(parents=True, exist_ok=True)
+    check_space(job)
     tmp = partial_path(job.output)
     progress = ProgressLog(job.source.name, output_seconds(job))
     code, stderr = _run_ffmpeg(build_command(job, tmp), progress)

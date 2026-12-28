@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .config import Config
-from .render import tool_version
+from .render import LOW_SPACE, disk_usage, tool_version
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,11 @@ def health_checks(cfg: Config) -> list[Check]:
     p = cfg.paths
     for label, path in (("watch_dir", p.watch_dir), ("work_dir", p.work_dir)):
         out.append(Check("Folders", label, path.is_dir(), str(path)))
+    try:
+        free = disk_usage(p.work_dir).free
+        out.append(Check("Folders", "render space", free >= LOW_SPACE, f"{free / 1024**3:.1f} GB free"))
+    except OSError as exc:
+        out.append(Check("Folders", "render space", False, str(exc)))
     out.append(Check("Folders", "state dir", p.state_file.parent.is_dir(), str(p.state_file.parent)))
     out.append(Check("Assets", "intro_clip", p.intro_clip.is_file(), str(p.intro_clip)))
     ref = p.preroll_reference

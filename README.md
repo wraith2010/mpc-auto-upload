@@ -503,7 +503,9 @@ service-upload settle "2026-05-03 10-15-02.mp4" --not-there                    #
 
 **Disk.** Renders are deleted after upload. Originals stay on the NAS,
 untouched; clean them up there whenever you like (the uploader won't mind
-them disappearing).
+them disappearing). A render doesn't start unless there's room on its disk for a
+file the size of the recording, plus 2 GB. The System page shows that disk and
+the NAS share separately, and `check` fails below 10 GB free.
 
 **Fallbacks.** Each clock-fallback trim logs a warning with the reason
 detection refused. If that happens every week, check that the recording
