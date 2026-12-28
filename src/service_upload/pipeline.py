@@ -207,7 +207,7 @@ def _email(run: _Run, name: str, rec: dict) -> None:
         run.store.update(name, email_error=str(exc)[-500:])
         run.event(name, "email failed", f"{exc}"[-500:] + "; send it again from the recording's page")
         return
-    to = list(settings.recipients)
+    to = list(settings.everyone)
     run.store.update(name, emailed_video=video_id, emailed_at=time.time(), emailed_to=to, email_error=None)
     log.info("%s: link emailed to %s", name, ", ".join(to))
     run.event(name, "emailed", f"link sent to {', '.join(to)}", {"video_id": video_id, "to": to})
@@ -714,7 +714,7 @@ def email_again(cfg: Config, name: str, send: Callable[..., None] | None = None)
             raise ValueError("Email is turned off. Turn it on under Email on the System page.")
         plan = plan_recording(name, cfg.schedule)
         (send or notify.send)(settings, notify.upload_email(settings, rec, plan.recorded_at if plan else None))
-        to = list(settings.recipients)
+        to = list(settings.everyone)
         store.update(name, emailed_video=rec["video_id"], emailed_at=time.time(), emailed_to=to, email_error=None)
     try:
         history = History.for_config(cfg)

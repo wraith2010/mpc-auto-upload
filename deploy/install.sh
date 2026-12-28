@@ -177,7 +177,7 @@ fi
 
 if ((new_alerts)); then
     systemctl enable --now service-upload-alerts.timer
-    log "  alerts on: say who to email on the dashboard's System page"
+    log "  alerts on: set the admin email on the dashboard's System page"
 fi
 
 log "Dashboard"

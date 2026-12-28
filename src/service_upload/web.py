@@ -1393,7 +1393,7 @@ class App(ShortsPages):
                 f"{e('; '.join(s.problems()))}.</div></div>"
             )
         status = (
-            badge("on", "ok", f"on · to {len(s.recipients)} address{'es' if len(s.recipients) != 1 else ''}")
+            badge("on", "ok", f"on · to {len(s.everyone)} address{'es' if len(s.everyone) != 1 else ''}")
             if s.enabled
             else badge("off", "muted")
         )
@@ -1411,19 +1411,19 @@ class App(ShortsPages):
             f"<div class=full style='display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap'>"
             f"<label class=check><input type=checkbox name=enabled value=1{' checked' if s.enabled else ''}>"
             f"Email the link after each upload</label>{status}</div>"
-            "<div class='full note'>Once a service is on YouTube, everyone below gets an email with its link, asking "
-            "for it to go in this week's eblast. A corrected re-upload sends the new link too.</div>"
+            "<div class='full note'>Once a full service is on YouTube, the distribution list gets an email with its "
+            "link, asking for it to go in this week's eblast, and the admin gets a copy. A corrected re-upload sends "
+            "the new link too. Shorts aren't emailed.</div>"
             "<div class=sep></div>"
-            "<label for=em-to>Send to</label><div>"
-            f"<textarea id=em-to name=recipients rows=3 placeholder='you@example.com&#10;office@church.org'>"
+            "<label for=em-admin>Admin email</label><div>"
+            f"<input id=em-admin name=admin value='{e(s.admin)}' placeholder='you@example.com'>"
+            "<div class=hint>Gets a copy of everything sent to the distribution list, and is the only one told "
+            "about problems: a recording held or failing, none arriving after a service, shorts that fail, an update "
+            "that can't be installed. Problems are sent even with the box above unticked.</div></div>"
+            "<label for=em-to>Distribution list</label><div>"
+            f"<textarea id=em-to name=recipients rows=3 placeholder='office@church.org'>"
             f"{e(chr(10).join(s.recipients))}</textarea>"
-            "<div class=hint>One address per line: yourself and the church office.</div></div>"
-            "<label for=em-alerts>Send problems to</label><div>"
-            f"<textarea id=em-alerts name=alert_recipients rows=2 placeholder='you@example.com'>"
-            f"{e(chr(10).join(s.alert_recipients))}</textarea>"
-            "<div class=hint>Whoever looks after the uploader. They're told when a recording is held or keeps "
-            "failing, none has arrived after a service, or an update can't be installed. Works even with the "
-            "email above turned off. Blank: nobody is told.</div></div>"
+            "<div class=hint>One address per line. They only hear about new full service videos.</div></div>"
             "<label for=em-from>From</label><div>"
             f"<input id=em-from name=sender value='{e(s.sender)}' placeholder='Service Uploader &lt;you@gmail.com&gt;'>"
             "<div class=hint>Usually the same address you sign in with below.</div></div>"
@@ -1474,16 +1474,16 @@ class App(ShortsPages):
             if s.enabled and s.problems():
                 return f"Saved, but nothing can be sent until you {'; '.join(s.problems())}.", ""
             return ("Saved. An email goes out after each upload." if s.enabled else "Saved. Email is off."), ""
-        alerts = notify.for_alerts(s)
         try:
-            if s.recipients or not alerts.recipients:
+            if s.recipients or not s.admin:
                 notify.send(s, self.sample_email(s))
-            if alerts.recipients:
+            if s.admin:
                 sample = "This is only a test: nothing is wrong. Problems are sent to this address."
-                notify.send(alerts, notify.alert_email(alerts, [sample], test=True))
+                admin = notify.for_admin(s)
+                notify.send(admin, notify.alert_email(admin, [sample], test=True))
         except notify.EmailError as ex:
             return "", f"Saved, but the test wasn't sent: {ex}."
-        to = ", ".join(dict.fromkeys(s.recipients + alerts.recipients))
+        to = ", ".join(s.everyone)
         log.info("test email sent to %s", to)
         return f"Saved, and a test sent to {to}.", ""
 

@@ -20,11 +20,16 @@ from tests.test_pipeline import EARLY, SUNDAY, Harness
 AFTERNOON = datetime(2026, 5, 3, 14, 31).timestamp()
 
 
+OFFICE = EmailSettings(
+    recipients=("office@church.org",), admin="me@example.com", sender="u@x.org", smtp_host="smtp.x.org"
+)
+
+
 @pytest.fixture
 def h(tmp_path):
     h = Harness(tmp_path)
     h.cfg.paths.state_file.parent.mkdir(parents=True, exist_ok=True)
-    notify.save(h.cfg, EmailSettings(alert_recipients=("me@example.com",), sender="u@x.org", smtp_host="smtp.x.org"))
+    notify.save(h.cfg, OFFICE)
     return h
 
 
@@ -35,7 +40,7 @@ def look(h, now=AFTERNOON):
     assert len(sent) <= 1
     if not sent:
         return None
-    assert sent[0]["To"] == "me@example.com"
+    assert sent[0]["To"] == "me@example.com" and not sent[0]["Cc"]  # never the distribution list
     return " ".join(sent[0].get_content().split())
 
 
@@ -108,6 +113,22 @@ def test_a_failed_deploy_is_reported_even_after_the_rollback(h):
     assert "git fetch failed" in look(h, monday + 3600)
 
 
+def test_shorts_that_fail_are_reported(h):
+    clip = {"title": "Hope", "status": "draft"}
+    shorts = {"a": {**clip, "error": "Upload failed: quota"}, "b": clip}
+    data = {"jobs": {SUNDAY: {"status": "failed", "error": "no speech"}}, "shorts": shorts}
+    h.cfg.paths.state_file.with_name("shorts.json").write_text(json.dumps(data))
+    body = look(h, AFTERNOON + 2 * 86400)
+    assert f"Shorts couldn't be made from {SUNDAY}: no speech" in body
+    assert body.count("The short 'Hope'") == 1 and "Upload failed: quota" in body
+
+
+def test_a_link_that_did_not_reach_everyone_is_reported(h):
+    store = StateStore(h.cfg.paths.state_file)
+    store.update(SUNDAY, stage="done", video_id="v1", title="Sunday Service", email_error="refused office@church.org")
+    assert "link to Sunday Service didn't reach everyone: refused office" in look(h)
+
+
 def test_an_email_that_fails_is_tried_again(h):
     def down(s, m):
         raise OSError("no route")
@@ -126,12 +147,12 @@ def test_set_up_and_tested_from_the_dashboard(h, monkeypatch):
     monkeypatch.setattr(notify, "SMTP", FakeSMTP)
     FakeSMTP.sent, FakeSMTP.fail = [], None
     app = web.App(h.cfg, "pw")
-    form = {**FORM, "enabled": "", "recipients": "", "alert_recipients": "me@example.com", "do": "test"}
+    form = {**FORM, "enabled": "", "recipients": "", "admin": "me@example.com", "do": "test"}
     msg, err = app.email_action(form)
     assert not err and "me@example.com" in msg
     ((_, mail),) = FakeSMTP.sent
     assert mail["Subject"].startswith("[Test] ") and "nothing is wrong" in mail.get_content()
-    assert "Send problems to" in app.system_page() and "me@example.com" in app.system_page()
+    assert "Admin email" in app.system_page() and "me@example.com" in app.system_page()
 
 
 def test_the_alerts_job_does_not_wait_for_the_mounts():

@@ -153,9 +153,16 @@ The face detection model in `src/service_upload/models/` is YuNet from the
 ## Email when a service is uploaded
 
 Set it up on the dashboard's **System** page, under *Email when a service is
-uploaded*: who to send to (one address per line, such as yourself and the
-church office), the From address, the mail server and its sign-in, and the
-wording. **Save and send a test** sends a sample to everyone on the list.
+uploaded*: the admin email, the distribution list (one address per line, such as
+the church office), the From address, the mail server and its sign-in, and the
+wording. **Save and send a test** sends a sample to the list and the admin.
+
+| | Admin | Distribution list |
+|---|---|---|
+| A full service is on YouTube, with its link | a copy (Cc) | yes |
+| Something went wrong | yes | no |
+| A short was published | no | no |
+
 For Gmail, use `smtp.gmail.com`, port 587, STARTTLS, and an
 [app password](https://myaccount.google.com/apppasswords), not the account
 password.
@@ -171,13 +178,15 @@ password.
 
 ## Email when something goes wrong
 
-Put your own address under *Send problems to* in the same form. It's a separate
-list, so the church office only gets the links. `service-upload alerts` looks
-every 10 minutes and sends an email when:
+Problems go only to the admin email in the same form, even with the emails about
+uploads turned off. `service-upload alerts` looks every 10 minutes and sends one
+when:
 
 - a recording is held, fails twice in a row, or can't reach YouTube for an hour;
 - there's no recording 4 hours after the service was due to start
   (`schedule.alert_after_minutes`), or the recordings folder can't be read;
+- shorts couldn't be made from a service, or a short failed to render or upload;
+- the email with a service's link didn't reach everyone;
 - an update couldn't be installed.
 
 Each problem is emailed once. It runs apart from the uploader and doesn't need

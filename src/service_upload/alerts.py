@@ -1,10 +1,10 @@
-"""Email the person who looks after the uploader when something needs them.
+"""Email the admin when something needs a person.
 
 Run every few minutes by service-upload-alerts.timer, separately from the
 pipeline and without needing its mounts: the worst faults, such as the NAS
 share being down, are the ones that stop a run from starting at all.
 
-It only reads what the others record (``state.json``, ``deploy.json``). What has
+It only reads what the others record (``state.json``, ``shorts.json``, ``deploy.json``). What has
 been sent is kept in ``alerts.json``, so each problem is emailed once, and again
 only if it goes away and comes back.
 """
@@ -52,6 +52,9 @@ def _recording_problems(store: StateStore) -> list[Problem]:
     out = []
     for name, rec in store.items():
         stage, error = rec.get("stage"), rec.get("last_error")
+        if rec.get("email_error"):
+            text = f"The email with the link to {rec.get('title') or name} didn't reach everyone: {rec['email_error']}"
+            out.append(Problem(f"email:{name}:{rec.get('video_id')}", text))
         if stage == Stage.HELD.value:
             out.append(Problem(f"held:{name}:{rec.get('held_at')}", f"{name} is held: {rec.get('reason')}"))
         elif stage in (Stage.DONE.value, Stage.SKIPPED.value) or not error:
@@ -60,6 +63,20 @@ def _recording_problems(store: StateStore) -> list[Problem]:
             out.append(Problem(f"offline:{name}", f"{name} can't be uploaded, YouTube can't be reached: {error}", HOUR))
         elif int(rec.get("attempts") or 0) >= 2:
             out.append(Problem(f"failing:{name}", f"{name} keeps failing: {error}"))
+    return out
+
+
+def _shorts_problems(cfg: Config) -> list[Problem]:
+    data = _read(cfg.paths.state_file.with_name("shorts.json"))
+    out = [
+        Problem(f"shorts:{name}", f"Shorts couldn't be made from {name}: {job.get('error')}")
+        for name, job in (data.get("jobs") or {}).items()
+        if job.get("status") == "failed"
+    ]
+    for short_id, s in (data.get("shorts") or {}).items():
+        # A draft has an error when its upload failed or was cut off.
+        if s.get("error") and s.get("status") in ("failed", "draft"):
+            out.append(Problem(f"short:{short_id}:{s['error']}", f"The short {s.get('title')!r}: {s['error']}"))
     return out
 
 
@@ -118,7 +135,9 @@ def _deploy_problems(cfg: Config) -> list[Problem]:
 
 def problems(cfg: Config, now: float) -> list[Problem]:
     store = StateStore(cfg.paths.state_file)
-    return _recording_problems(store) + _missing_recording(cfg, store, now) + _deploy_problems(cfg)
+    return (
+        _recording_problems(store) + _missing_recording(cfg, store, now) + _shorts_problems(cfg) + _deploy_problems(cfg)
+    )
 
 
 def check(
@@ -127,8 +146,8 @@ def check(
     now: float | None = None,
 ) -> int:
     """Email any problems not emailed before, together. Returns how many there were."""
-    settings = notify.for_alerts(notify.load(cfg))
-    if not settings.recipients:
+    settings = notify.for_admin(notify.load(cfg))
+    if not settings.admin:
         return 0  # not set up; nothing is marked as sent, so turning it on reports what's wrong then
     now = time.time() if now is None else now
     path = cfg.paths.state_file.with_name("alerts.json")
@@ -145,7 +164,7 @@ def check(
         else:
             for p in new:
                 known[p.key]["sent"] = now
-            log.info("alert sent to %s: %s", ", ".join(settings.recipients), "; ".join(p.text for p in new))
+            log.info("alert sent to %s: %s", settings.admin, "; ".join(p.text for p in new))
     if known != before:
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(known, indent=2), encoding="utf-8")
