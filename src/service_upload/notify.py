@@ -4,6 +4,8 @@ Set up from the dashboard's System page, not the config file: the settings
 (SMTP server, sign-in, who to tell, the wording) live in ``email.json`` next to
 the state file, written 0600 because it holds the SMTP password.
 
+Alerts that something needs a person go to their own list (see ``alerts.py``).
+
 One email goes to everyone on the list after each upload, a re-upload included
 (its link is new). A failure to send never holds up or undoes an upload: it's
 logged, recorded on the recording, and the dashboard can send it again.
@@ -16,7 +18,7 @@ import os
 import re
 import smtplib
 import ssl
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
@@ -58,6 +60,7 @@ class EmailError(ValueError):
 class EmailSettings:
     enabled: bool = False
     recipients: tuple[str, ...] = ()
+    alert_recipients: tuple[str, ...] = ()  # who hears about problems; works with ``enabled`` off too
     sender: str = ""
     smtp_host: str = ""
     smtp_port: int = 587
@@ -97,7 +100,8 @@ def load(cfg: Config) -> EmailSettings:
         return EmailSettings()
     known = {f.name for f in fields(EmailSettings)}
     data = {k: v for k, v in raw.items() if k in known}
-    data["recipients"] = tuple(data.get("recipients") or ())
+    for key in ("recipients", "alert_recipients"):
+        data[key] = tuple(data.get(key) or ())
     try:
         data["smtp_port"] = int(data.get("smtp_port", 587))
         return EmailSettings(**data)
@@ -111,7 +115,7 @@ def save(cfg: Config, s: EmailSettings) -> None:
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump({**asdict(s), "recipients": list(s.recipients)}, fh, indent=2)
+        json.dump(asdict(s), fh, indent=2)
     os.chmod(tmp, 0o600)  # in case it already existed with looser permissions
     tmp.replace(path)
 
@@ -159,6 +163,7 @@ def from_form(form: dict[str, str], current: EmailSettings) -> EmailSettings:
     return EmailSettings(
         enabled=bool(form.get("enabled")),
         recipients=parse_addresses(form.get("recipients", "")),
+        alert_recipients=parse_addresses(form.get("alert_recipients", "")),
         sender=sender,
         smtp_host=form.get("smtp_host", "").strip(),
         smtp_port=port,
@@ -205,6 +210,10 @@ def compose(
             "This is a test from the Service Uploader's System page. When a service is uploaded, an email like the "
             "one below goes to everyone on the list.\n\n" + "-" * 40 + "\n\n" + body
         )
+    return _message(s, subject, body)
+
+
+def _message(s: EmailSettings, subject: str, body: str) -> EmailMessage:
     msg = EmailMessage()
     msg["Subject"] = subject.replace("\n", " ")
     msg["From"] = s.sender
@@ -245,6 +254,19 @@ def send(s: EmailSettings, msg: EmailMessage) -> None:
         raise EmailError(f"the mail server refused {', '.join(ex.recipients)}") from ex
     except (smtplib.SMTPException, OSError) as ex:
         raise EmailError(f"couldn't send through {s.smtp_host}:{s.smtp_port}: {ex}") from ex
+
+
+def for_alerts(s: EmailSettings) -> EmailSettings:
+    """The same mail server, but to the people who hear about problems."""
+    return replace(s, recipients=s.alert_recipients)
+
+
+def alert_email(s: EmailSettings, problems: list[str], test: bool = False) -> EmailMessage:
+    n = len(problems)
+    subject = "Service Uploader: " + ("something needs you" if n == 1 else f"{n} things need you")
+    body = "\n\n".join(f"* {p}" for p in problems)
+    body += "\n\nThe dashboard's Overview and System pages have the details. Each problem is emailed once."
+    return _message(s, ("[Test] " if test else "") + subject, body)
 
 
 def upload_email(s: EmailSettings, rec: dict, recorded_at: datetime | None) -> EmailMessage:

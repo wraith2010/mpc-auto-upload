@@ -1,0 +1,9 @@
+[Unit]
+Description=Look for problems with the service uploader every 10 minutes
+
+[Timer]
+OnCalendar=*:8/10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

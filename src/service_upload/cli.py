@@ -51,6 +51,14 @@ def _cmd_publish(cfg, args) -> int:
         return 0
 
 
+def _cmd_alerts(cfg, args) -> int:
+    from .alerts import check
+
+    n = check(cfg)
+    print(f"{n} new problem(s) emailed")
+    return 0
+
+
 def _cmd_check(cfg, args) -> int:
     from .checks import health_checks
 
@@ -116,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("shorts", help="make draft shorts from uploaded services").set_defaults(func=_cmd_shorts)
     sub.add_parser("publish", help="render edited shorts and upload the approved ones").set_defaults(func=_cmd_publish)
+    sub.add_parser("alerts", help="email anything new that needs a person").set_defaults(func=_cmd_alerts)
     sub.add_parser("check", help="verify tools, paths and credentials are in place").set_defaults(func=_cmd_check)
     sub.add_parser("status", help="list recordings and their stages").set_defaults(func=_cmd_status)
 

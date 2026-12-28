@@ -169,6 +169,21 @@ password.
 - A failed email never holds up an upload. It's logged and shown on the
   recording's page, with a button to send it again.
 
+## Email when something goes wrong
+
+Put your own address under *Send problems to* in the same form. It's a separate
+list, so the church office only gets the links. `service-upload alerts` looks
+every 10 minutes and sends an email when:
+
+- a recording is held, fails twice in a row, or can't reach YouTube for an hour;
+- there's no recording 4 hours after the service was due to start
+  (`schedule.alert_after_minutes`), or the recordings folder can't be read;
+- an update couldn't be installed.
+
+Each problem is emailed once. It runs apart from the uploader and doesn't need
+the NAS share, so it still works when the uploader can't start. It can't help if
+the container itself or its internet connection is down.
+
 ## Public site and the YouTube API audit
 
 YouTube restricts uploads from API projects it hasn't audited to **private**,
@@ -215,6 +230,7 @@ src/service_upload/
   render.py      ffmpeg command (trim, intro, eq, loudnorm)
   upload.py      YouTube resumable upload (public)
   notify.py      email with the new video's link (set up on the dashboard)
+  alerts.py      email when something needs a person
   pipeline.py    one pass over the watch folder
   history.py     run history for the dashboard (SQLite next to state.json)
   checks.py      health checks shared by `check` and the dashboard
@@ -227,7 +243,7 @@ src/service_upload/
                  shorts state and settings; the media folder
   cli.py         `service-upload` entry point
   authorize.py   `service-upload-authorize` (one-time, on a desktop)
-systemd/         upload, shorts, publish and auto-deploy timers; dashboard service
+systemd/         upload, shorts, publish, alerts and auto-deploy timers; dashboard service
 deploy/          install.sh, auto-deploy.sh + ci_status.py, polkit rule for Run now
 docs/            lxc-spec.md: container spec and reasoning
 tests/           pytest suite (synthetic audio; no real recordings)

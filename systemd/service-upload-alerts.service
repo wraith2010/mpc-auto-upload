@@ -1,0 +1,24 @@
+[Unit]
+Description=Email anything about the service uploader that needs a person
+Documentation=file:///opt/service-upload/README.md
+After=network-online.target
+Wants=network-online.target
+# No RequiresMountsFor: a missing mount is one of the things to report.
+
+[Service]
+Type=oneshot
+User=svcupload
+Group=svcupload
+Environment=SERVICE_UPLOAD_CONFIG=/etc/service-upload/config.yaml
+ExecStart=/opt/service-upload/venv/bin/service-upload alerts
+TimeoutStartSec=5min
+Nice=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/service-upload
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes

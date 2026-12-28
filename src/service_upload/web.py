@@ -1798,6 +1798,12 @@ class App(ShortsPages):
             f"<textarea id=em-to name=recipients rows=3 placeholder='you@example.com&#10;office@church.org'>"
             f"{e(chr(10).join(s.recipients))}</textarea>"
             "<div class=hint>One address per line: yourself and the church office.</div></div>"
+            "<label for=em-alerts>Send problems to</label><div>"
+            f"<textarea id=em-alerts name=alert_recipients rows=2 placeholder='you@example.com'>"
+            f"{e(chr(10).join(s.alert_recipients))}</textarea>"
+            "<div class=hint>Whoever looks after the uploader. They're told when a recording is held or keeps "
+            "failing, none has arrived after a service, or an update can't be installed. Works even with the "
+            "email above turned off. Blank: nobody is told.</div></div>"
             "<label for=em-from>From</label><div>"
             f"<input id=em-from name=sender value='{e(s.sender)}' placeholder='Service Uploader &lt;you@gmail.com&gt;'>"
             "<div class=hint>Usually the same address you sign in with below.</div></div>"
@@ -1848,12 +1854,18 @@ class App(ShortsPages):
             if s.enabled and s.problems():
                 return f"Saved, but nothing can be sent until you {'; '.join(s.problems())}.", ""
             return ("Saved. An email goes out after each upload." if s.enabled else "Saved. Email is off."), ""
+        alerts = notify.for_alerts(s)
         try:
-            notify.send(s, self.sample_email(s))
+            if s.recipients or not alerts.recipients:
+                notify.send(s, self.sample_email(s))
+            if alerts.recipients:
+                sample = "This is only a test: nothing is wrong. Problems are sent to this address."
+                notify.send(alerts, notify.alert_email(alerts, [sample], test=True))
         except notify.EmailError as ex:
             return "", f"Saved, but the test wasn't sent: {ex}."
-        log.info("test email sent to %s", ", ".join(s.recipients))
-        return f"Saved, and a test sent to {', '.join(s.recipients)}.", ""
+        to = ", ".join(dict.fromkeys(s.recipients + alerts.recipients))
+        log.info("test email sent to %s", to)
+        return f"Saved, and a test sent to {to}.", ""
 
     def sample_email(self, s: notify.EmailSettings):
         """A test: the latest upload's email, or a made-up one if there hasn't been one."""
