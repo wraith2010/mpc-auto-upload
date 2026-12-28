@@ -24,7 +24,10 @@ jobs:
       - name: Install ffmpeg
         run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
       - name: Install
-        run: pip install -e ".[dev]"
+        run: |
+          pip install --require-hashes -r requirements.lock
+          pip install -e ".[dev]"
+          pip check
       - name: Lint
         run: ruff check . && ruff format --check .
       - name: Test

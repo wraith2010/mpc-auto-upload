@@ -95,8 +95,10 @@ esac
 
 log "Python venv in $INSTALL_DIR/venv"
 [[ -x "$INSTALL_DIR/venv/bin/python" ]] || python3 -m venv "$INSTALL_DIR/venv"
-"$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip
-"$INSTALL_DIR/venv/bin/pip" install -q --upgrade "$REPO_DIR"
+# Exactly the versions CI tested, so rolling back to an older commit restores its packages too.
+"$INSTALL_DIR/venv/bin/pip" install -q --require-hashes -r "$REPO_DIR/requirements.lock"
+"$INSTALL_DIR/venv/bin/pip" install -q --upgrade --no-deps "$REPO_DIR"
+"$INSTALL_DIR/venv/bin/pip" check
 install -m 0644 "$REPO_DIR/README.md" "$INSTALL_DIR/README.md"
 # What's installed, for the dashboard's footer and System page.
 if git -C "$REPO_DIR" rev-parse --verify -q HEAD >/dev/null; then

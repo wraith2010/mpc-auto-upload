@@ -245,6 +245,7 @@ src/service_upload/
   authorize.py   `service-upload-authorize` (one-time, on a desktop)
 systemd/         upload, shorts, publish, alerts and auto-deploy timers; dashboard service
 deploy/          install.sh, auto-deploy.sh + ci_status.py, polkit rule for Run now
+requirements.lock  exact dependency versions (see Development)
 docs/            lxc-spec.md: container spec and reasoning
 tests/           pytest suite (synthetic audio; no real recordings)
 ```
@@ -523,6 +524,17 @@ python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 pytest
 ruff check . && ruff format --check .
+```
+
+**Dependencies.** `pyproject.toml` says what's needed and `requirements.lock`
+pins the exact versions, with hashes, that CI tests and the container installs.
+After changing the first, or to take newer versions, regenerate the lock (leave
+off `--upgrade` to change as little as possible) and let CI test it:
+
+```bash
+pip install uv
+uv pip compile pyproject.toml --universal --python-version 3.11 --generate-hashes \
+  --no-header --no-annotate --upgrade -o requirements.lock
 ```
 
 The detection tests generate synthetic audio: a looping tone melody as the

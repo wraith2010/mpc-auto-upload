@@ -49,3 +49,5 @@ Thumbs.db
 
 # --- Built site output ---
 site/_site/
+# ... but this one is what the container installs from.
+!requirements.lock
