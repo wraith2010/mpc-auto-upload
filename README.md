@@ -84,7 +84,9 @@ normalisation. Only the trim varies.
   otherwise we'd pick up a stream that's still live.
 - **State is per-file with stages** (`seen → rendered → uploaded → done`,
   or `held`/`skipped`). A crash during upload resumes without re-rendering, and a
-  finished upload is never repeated.
+  finished upload is never repeated: a retry carries on with the same upload, so
+  YouTube says how much it has, or which video it became. If YouTube no longer
+  knows, the recording is held until someone looks (see [Operate](#operate)).
 - **Recordings are never moved or changed.** They stay on the NAS where OBS
   put them. The state file (on backed-up storage) is what says a recording is
   done, so the share can be mounted read-only.
@@ -151,9 +153,16 @@ The face detection model in `src/service_upload/models/` is YuNet from the
 ## Email when a service is uploaded
 
 Set it up on the dashboard's **System** page, under *Email when a service is
-uploaded*: who to send to (one address per line, such as yourself and the
-church office), the From address, the mail server and its sign-in, and the
-wording. **Save and send a test** sends a sample to everyone on the list.
+uploaded*: the admin email, the distribution list (one address per line, such as
+the church office), the From address, the mail server and its sign-in, and the
+wording. **Save and send a test** sends a sample to the list and the admin.
+
+| | Admin | Distribution list |
+|---|---|---|
+| A full service is on YouTube, with its link | a copy (Cc) | yes |
+| Something went wrong | yes | no |
+| A short was published | no | no |
+
 For Gmail, use `smtp.gmail.com`, port 587, STARTTLS, and an
 [app password](https://myaccount.google.com/apppasswords), not the account
 password.
@@ -166,6 +175,23 @@ password.
   and says which link it replaces.
 - A failed email never holds up an upload. It's logged and shown on the
   recording's page, with a button to send it again.
+
+## Email when something goes wrong
+
+Problems go only to the admin email in the same form, even with the emails about
+uploads turned off. `service-upload alerts` looks every 10 minutes and sends one
+when:
+
+- a recording is held, fails twice in a row, or can't reach YouTube for an hour;
+- there's no recording 4 hours after the service was due to start
+  (`schedule.alert_after_minutes`), or the recordings folder can't be read;
+- shorts couldn't be made from a service, or a short failed to render or upload;
+- the email with a service's link didn't reach everyone;
+- an update couldn't be installed.
+
+Each problem is emailed once. It runs apart from the uploader and doesn't need
+the NAS share, so it still works when the uploader can't start. It can't help if
+the container itself or its internet connection is down.
 
 ## Public site and the YouTube API audit
 
@@ -213,10 +239,12 @@ src/service_upload/
   render.py      ffmpeg command (trim, intro, eq, loudnorm)
   upload.py      YouTube resumable upload (public)
   notify.py      email with the new video's link (set up on the dashboard)
+  alerts.py      email when something needs a person
   pipeline.py    one pass over the watch folder
   history.py     run history for the dashboard (SQLite next to state.json)
   checks.py      health checks shared by `check` and the dashboard
   web.py         the dashboard (`service-upload web`)
+  static/        the dashboard's CSS and JavaScript, put into each page by web.py
   web_shorts.py  its Shorts and Media pages (web_common.py: shared HTML helpers)
   shorts.py      making, reviewing and publishing shorts
   transcribe.py, suggest.py, reframe.py, shortrender.py
@@ -225,8 +253,9 @@ src/service_upload/
                  shorts state and settings; the media folder
   cli.py         `service-upload` entry point
   authorize.py   `service-upload-authorize` (one-time, on a desktop)
-systemd/         upload, shorts, publish and auto-deploy timers; dashboard service
+systemd/         upload, shorts, publish, alerts and auto-deploy timers; dashboard service
 deploy/          install.sh, auto-deploy.sh + ci_status.py, polkit rule for Run now
+requirements.lock  exact dependency versions (see Development)
 docs/            lxc-spec.md: container spec and reasoning
 tests/           pytest suite (synthetic audio; no real recordings)
 ```
@@ -339,7 +368,7 @@ to the host mount.
 
 | Page | What's on it |
 |---|---|
-| Overview | Anything that needs you (held recordings, with a form to release them), the queue, last upload, next service, how recent trims were found, errors this week, recent activity |
+| Overview | Anything that needs you (held recordings, with a form to release them), one queue for recordings and shorts, last upload, next service, how recent trims were found, errors this week, recent activity |
 | Recordings | Every recording and its stage; open one for its trim, detection result, YouTube link and full history |
 | Runs | Every timer run that did something, with counts; open one for its events and log |
 | Logs | The last 500 log lines across runs, or only warnings and errors |
@@ -467,14 +496,27 @@ service-upload release "2026-05-03 10-15-02.mp4" --no-trim
 
 Or use the form on the dashboard's Overview page. It's processed on the
 next timer run. A recording that fails 3 times in a row (render or upload)
-is also held.
+is also held. Not being able to reach YouTube doesn't count: that's tried again
+on every run for a day. **Process** then uploads the finished render without
+making it again.
+
+**It may already be on YouTube.** If an upload was cut off and YouTube can't say
+whether it finished, the recording is held rather than risk publishing it twice.
+Look in YouTube Studio, then use the form on the dashboard, or:
+
+```bash
+service-upload settle "2026-05-03 10-15-02.mp4" --video https://youtu.be/...   # it's there
+service-upload settle "2026-05-03 10-15-02.mp4" --not-there                    # it isn't: upload it
+```
 
 **After each service upload**, check the video on YouTube: it is already public.
 (Shorts are different: they wait for your approval.)
 
 **Disk.** Renders are deleted after upload. Originals stay on the NAS,
 untouched; clean them up there whenever you like (the uploader won't mind
-them disappearing).
+them disappearing). A render doesn't start unless there's room on its disk for a
+file the size of the recording, plus 2 GB. The System page shows that disk and
+the NAS share separately, and `check` fails below 10 GB free.
 
 **Fallbacks.** Each clock-fallback trim logs a warning with the reason
 detection refused. If that happens every week, check that the recording
@@ -492,6 +534,17 @@ python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 pytest
 ruff check . && ruff format --check .
+```
+
+**Dependencies.** `pyproject.toml` says what's needed and `requirements.lock`
+pins the exact versions, with hashes, that CI tests and the container installs.
+After changing the first, or to take newer versions, regenerate the lock (leave
+off `--upgrade` to change as little as possible) and let CI test it:
+
+```bash
+pip install uv
+uv pip compile pyproject.toml --universal --python-version 3.11 --generate-hashes \
+  --no-header --no-annotate --upgrade -o requirements.lock
 ```
 
 The detection tests generate synthetic audio: a looping tone melody as the

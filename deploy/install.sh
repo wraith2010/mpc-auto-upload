@@ -95,8 +95,10 @@ esac
 
 log "Python venv in $INSTALL_DIR/venv"
 [[ -x "$INSTALL_DIR/venv/bin/python" ]] || python3 -m venv "$INSTALL_DIR/venv"
-"$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip
-"$INSTALL_DIR/venv/bin/pip" install -q --upgrade "$REPO_DIR"
+# Exactly the versions CI tested, so rolling back to an older commit restores its packages too.
+"$INSTALL_DIR/venv/bin/pip" install -q --require-hashes -r "$REPO_DIR/requirements.lock"
+"$INSTALL_DIR/venv/bin/pip" install -q --upgrade --no-deps "$REPO_DIR"
+"$INSTALL_DIR/venv/bin/pip" check
 install -m 0644 "$REPO_DIR/README.md" "$INSTALL_DIR/README.md"
 # What's installed, for the dashboard's footer and System page.
 if git -C "$REPO_DIR" rev-parse --verify -q HEAD >/dev/null; then
@@ -139,6 +141,8 @@ log "systemd units"
 # The shorts timers are turned on once, when first installed; after that they're yours.
 new_shorts=0
 [[ -f /etc/systemd/system/service-upload-publish.timer ]] || new_shorts=1
+new_alerts=0
+[[ -f /etc/systemd/system/service-upload-alerts.timer ]] || new_alerts=1
 install -m 0644 "$REPO_DIR/systemd/service-upload.service" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload.timer" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload-web.service" /etc/systemd/system/
@@ -146,12 +150,14 @@ install -m 0644 "$REPO_DIR/systemd/service-upload-shorts.service" /etc/systemd/s
 install -m 0644 "$REPO_DIR/systemd/service-upload-shorts.timer" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload-publish.service" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload-publish.timer" /etc/systemd/system/
+install -m 0644 "$REPO_DIR/systemd/service-upload-alerts.service" /etc/systemd/system/
+install -m 0644 "$REPO_DIR/systemd/service-upload-alerts.timer" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload-deploy.service" /etc/systemd/system/
 install -m 0644 "$REPO_DIR/systemd/service-upload-deploy.timer" /etc/systemd/system/
 install -d -m 0755 "$INSTALL_DIR/bin"
 install -m 0755 "$REPO_DIR/deploy/auto-deploy.sh" "$INSTALL_DIR/bin/auto-deploy"
 for unit in service-upload.service service-upload-web.service service-upload-shorts.service \
-    service-upload-publish.service; do
+    service-upload-publish.service service-upload-alerts.service; do
     if [[ "$VIDEO_ROOT" != /srv/video || "$STATE_DIR" != /var/lib/service-upload ||
           "$WATCH_DIR" != /mnt/mpcstream ]]; then
         sed -i -e "s#/srv/video#${VIDEO_ROOT}#g" -e "s#/var/lib/service-upload#${STATE_DIR}#g" \
@@ -167,6 +173,11 @@ systemctl daemon-reload
 if ((new_shorts)); then
     systemctl enable --now service-upload-shorts.timer service-upload-publish.timer
     log "  shorts jobs on: nothing is published until someone approves it on the dashboard"
+fi
+
+if ((new_alerts)); then
+    systemctl enable --now service-upload-alerts.timer
+    log "  alerts on: set the admin email on the dashboard's System page"
 fi
 
 log "Dashboard"

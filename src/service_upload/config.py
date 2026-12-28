@@ -75,6 +75,8 @@ class Schedule:
     max_disagreement_minutes: float = 15.0
     # Cut this much before the detected pre-roll end (detection is +/- ~1 s).
     audio_pad_seconds: float = 3.0
+    # No recording this long after the service starts: email an alert. 0 turns that off.
+    alert_after_minutes: float = 240.0
 
 
 @dataclass(frozen=True)

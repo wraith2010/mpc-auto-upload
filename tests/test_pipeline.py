@@ -14,8 +14,17 @@ import pytest
 from service_upload import limits, pipeline
 from service_upload.config import Config, Paths, YouTubeSettings
 from service_upload.detect import Detection, DetectionError
-from service_upload.pipeline import Deps, queue_skipped, release, request_one, run_once
+from service_upload.pipeline import (
+    Deps,
+    parse_video_id,
+    queue_skipped,
+    release,
+    request_one,
+    run_once,
+    settle_upload,
+)
 from service_upload.state import StateStore
+from service_upload.upload import UploadOffline, UploadUnclear
 
 SUNDAY = "2026-05-03 10-15-02.mp4"  # nominal start 898 s in, clock cut 838 s
 MONDAY = "2026-05-04 19-00-00.mp4"
@@ -29,7 +38,7 @@ class FakeUploader:
         self.calls: list[dict] = []
         self.fail_times = fail_times
 
-    def upload(self, path, *, title, description, tags, category_id):
+    def upload(self, path, *, title, description, tags, category_id, session=None, on_session=None):
         if self.fail_times:
             self.fail_times -= 1
             raise RuntimeError("network down")
@@ -539,3 +548,136 @@ def test_queue_skipped(h):
     out = h.run()
     assert [out[n].status for n in THREE] == ["done", "done", "waiting"]
     assert queue_skipped(h.cfg) == 0
+
+
+# --- interrupted uploads and outages -------------------------------------------
+
+
+def upload_fails(h, *errors, session=None):
+    """The next uploads fail with these errors, after starting ``session`` if given. Returns the sessions passed in."""
+    real, left, given = h.uploader.upload, list(errors), []
+
+    def fake(path, *, session=None, on_session=None, _new=session, **kw):
+        given.append(session)
+        if left:
+            if _new:
+                on_session(_new)
+            raise left.pop(0)
+        return real(path, **kw)
+
+    h.uploader.upload = fake
+    return given
+
+
+def test_a_retry_carries_on_with_the_same_upload(h):
+    given = upload_fails(h, UploadOffline("reset"), session="https://up/1")
+    h.add(SUNDAY)
+    h.run()
+    h.run()
+    assert h.state(SUNDAY)["upload_session"] == "https://up/1"
+    assert h.run()[SUNDAY].status == "done"
+    assert given == [None, "https://up/1"] and h.state(SUNDAY)["upload_session"] is None
+
+
+def test_an_outage_is_waited_out_without_using_up_attempts(h):
+    upload_fails(h, *[UploadOffline("no DNS")] * 20)
+    h.add(SUNDAY)
+    h.run()
+    outs = []
+    for _ in range(20):
+        outs.append(h.run()[SUNDAY])
+        h.now += 900
+    assert [o.error for o in outs] == [True] + [False] * 19  # said once, not every quarter of an hour
+    assert h.state(SUNDAY)["stage"] == "rendered" and not h.state(SUNDAY)["attempts"]
+    assert h.run()[SUNDAY].status == "done"
+    assert len(h.renders) == 1 and h.state(SUNDAY)["offline_since"] is None
+
+
+def test_a_day_without_youtube_is_held_and_process_reuses_the_render(h):
+    upload_fails(h, UploadOffline("no DNS"), UploadOffline("no DNS"))
+    h.add(SUNDAY)
+    h.run()
+    h.run()
+    h.now += pipeline.OFFLINE_SECONDS
+    assert h.run()[SUNDAY].error and h.state(SUNDAY)["stage"] == "held"
+    request_one(h.cfg, SUNDAY)
+    assert h.run()[SUNDAY].status == "done"
+    assert len(h.renders) == 1
+
+
+def test_a_new_trim_never_reuses_the_old_render(h):
+    h.uploader.fail_times = 3
+    h.add(SUNDAY)
+    for _ in range(4):
+        h.run()
+    assert h.state(SUNDAY)["stage"] == "held"
+    release(h.cfg, SUNDAY, 1000.0)
+    h.render_fails = 3
+    for _ in range(3):
+        h.run()
+    assert h.state(SUNDAY)["stage"] == "held"
+    request_one(h.cfg, SUNDAY)
+    assert h.run()[SUNDAY].status == "done"
+    assert [r.trim_seconds for r in h.renders] == [1097.0, 1000.0]
+
+
+@pytest.fixture
+def unclear(h):
+    upload_fails(h, UploadUnclear("gone"), session="https://up/1")
+    h.add(SUNDAY)
+    h.run()
+    h.run()
+    return h
+
+
+def test_an_unclear_upload_waits_for_a_person(unclear):
+    h = unclear
+    assert h.state(SUNDAY)["stage"] == "held" and "may already be on YouTube" in h.state(SUNDAY)["reason"]
+    for refused in (lambda: request_one(h.cfg, SUNDAY), lambda: release(h.cfg, SUNDAY, 5.0)):
+        with pytest.raises(ValueError, match="may already be on YouTube"):
+            refused()
+    h.run()
+    assert h.uploader.calls == []
+
+
+def test_unclear_and_found_on_youtube(unclear):
+    h = unclear
+    settle_upload(h.cfg, SUNDAY, parse_video_id("https://youtu.be/abcdefghijk?t=3"))
+    assert h.run()[SUNDAY].status == "done"
+    assert h.state(SUNDAY)["video_id"] == "abcdefghijk" and h.uploader.calls == []
+
+
+def test_unclear_and_not_on_youtube(unclear):
+    h = unclear
+    settle_upload(h.cfg, SUNDAY, None)
+    assert h.run()[SUNDAY].status == "done"
+    assert len(h.uploader.calls) == 1 and len(h.renders) == 1
+    with pytest.raises(ValueError, match="isn't waiting"):
+        settle_upload(h.cfg, SUNDAY, None)
+
+
+def test_an_upload_begun_with_a_lost_render_is_unclear(h):
+    upload_fails(h, UploadOffline("reset"), session="https://up/1")
+    h.add(SUNDAY)
+    h.run()
+    h.run()
+    Path(h.state(SUNDAY)["render"]).unlink()
+    assert h.run()[SUNDAY].status == "held" and h.state(SUNDAY)["unclear"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "abc_EFG-ijk",
+        "https://www.youtube.com/watch?app=x&v=abc_EFG-ijk&t=1",
+        "https://studio.youtube.com/video/abc_EFG-ijk/edit",
+        " https://youtu.be/abc_EFG-ijk ",
+    ],
+)
+def test_parse_video_id(text):
+    assert parse_video_id(text) == "abc_EFG-ijk"
+
+
+def test_parse_video_id_refuses_anything_else():
+    with pytest.raises(ValueError):
+        parse_video_id("https://www.youtube.com/@marplepres")

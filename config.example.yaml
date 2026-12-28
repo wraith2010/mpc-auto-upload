@@ -39,6 +39,7 @@ schedule:
   search_after_minutes: 20
   max_disagreement_minutes: 15    # audio vs clock further apart than this -> held for review
   audio_pad_seconds: 3.0          # cut this long before the detected pre-roll end
+  alert_after_minutes: 240        # no recording this long after the service starts -> email an alert (0 = never)
 
 watch:
   min_age_minutes: 60             # wait this long after the last write; also unchanged in size across two runs

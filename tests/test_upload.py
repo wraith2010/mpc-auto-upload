@@ -181,3 +181,97 @@ def test_authorize_asks_which_account(tmp_path, monkeypatch):
     assert token.read_text() == '{"refresh_token": "r"}'
     assert "select_account" in seen["prompt"].split() and "consent" in seen["prompt"].split()
     assert seen["open_browser"] is False and "{url}" in seen["authorization_prompt_message"]
+
+
+# --- interrupted uploads, against Google's real client with a stub network -----
+
+
+class FakeYouTube:
+    """The resumable-upload side of YouTube, behind an httplib2-like ``http``."""
+
+    def __init__(self):
+        self.started, self.received, self.published = 0, 0, []
+        self.lose_reply = self.forgotten = self.down = False
+
+    def request(self, uri, method="GET", body=None, headers=None, **_):
+        import httplib2
+
+        if self.down:
+            raise httplib2.ServerNotFoundError("no DNS")
+        headers = {k.lower(): v for k, v in (headers or {}).items()}
+        if method == "POST":
+            self.started, self.received = self.started + 1, 0
+            return httplib2.Response({"status": 200, "location": f"https://up/{self.started}"}), b""
+        if self.forgotten:
+            return httplib2.Response({"status": 404}), b"gone"
+        sent, _, total = headers["content-range"].removeprefix("bytes ").partition("/")
+        if sent != "*":
+            self.received = int(sent.split("-")[1]) + 1
+            if self.received == int(total):
+                self.published.append(f"vid{self.started}")
+                if self.lose_reply:
+                    self.down = True
+                    raise ConnectionResetError("lost the reply")
+        if self.received == int(total):
+            return httplib2.Response({"status": 200}), b'{"id": "%s"}' % self.published[-1].encode()
+        return httplib2.Response({"status": 308, "range": f"bytes=0-{self.received - 1}"}), b""
+
+
+@pytest.fixture
+def tube(tmp_path):
+    from googleapiclient.discovery import build
+    from googleapiclient.http import MediaFileUpload
+
+    video = tmp_path / "x.mp4"
+    video.write_bytes(b"v" * 700_000)
+    net = FakeYouTube()
+
+    def uploader():
+        return YouTubeUploader(
+            build("youtube", "v3", http=net, cache_discovery=False, static_discovery=True),
+            media_factory=lambda p: MediaFileUpload(str(p), "video/mp4", chunksize=256 * 1024, resumable=True),
+            sleep=lambda s: None,
+        )
+
+    return net, uploader, video
+
+
+def test_a_lost_reply_is_not_published_twice(tube):
+    net, uploader, video = tube
+    net.lose_reply, sessions = True, []
+    with pytest.raises(upload.UploadOffline):
+        uploader().upload(video, **ARGS, on_session=sessions.append)
+    assert net.published == ["vid1"] and sessions == ["https://up/1"]
+    net.down = False
+    # a new process, later: it asks about the first upload rather than starting another
+    assert uploader().upload(video, **ARGS, session=sessions[-1]) == "vid1"
+    assert net.published == ["vid1"] and net.started == 1
+
+
+def test_an_interrupted_upload_carries_on_where_it_stopped(tube):
+    net, uploader, video = tube
+    net.started, net.received = 1, 262_144
+    assert uploader().upload(video, **ARGS, session="https://up/1") == "vid1"
+    assert net.started == 1
+
+
+def test_an_upload_youtube_has_forgotten_needs_a_person(tube):
+    net, uploader, video = tube
+    net.forgotten = True
+    with pytest.raises(upload.UploadUnclear):
+        uploader().upload(video, **ARGS, session="https://up/1")
+    assert net.started == 0 and net.published == []
+
+
+def test_no_network_counts_as_offline(tube):
+    net, uploader, video = tube
+    net.down = True
+    with pytest.raises(upload.UploadOffline):
+        uploader().upload(video, **ARGS)
+
+
+def test_only_passing_sign_in_faults_count_as_offline():
+    from google.auth.exceptions import RefreshError, TransportError
+
+    assert upload._retryable(TransportError("no route"))
+    assert not upload._retryable(RefreshError("invalid_grant"))

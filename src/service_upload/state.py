@@ -12,7 +12,11 @@ Each recording moves through stages::
   re-enters here and uploads again **without** re-rendering.
 * ``uploaded``: YouTube accepted it and we have a video id. It is never
   uploaded again, even if cleanup crashes before ``done``.
-* ``done``: the original has moved to the done dir and the render is deleted.
+* ``done``: the render is deleted. The original stays in the watch folder.
+
+While an upload is under way the record has ``upload_session``, so a retry carries
+on with it. ``unclear`` marks a held recording that may or may not have reached
+YouTube: it goes nowhere until a person says (``service-upload settle``).
 
 Writes go to a temp file followed by an atomic rename, so a crash can't leave
 half-written JSON.

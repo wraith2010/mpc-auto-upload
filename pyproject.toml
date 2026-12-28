@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -40,7 +40,7 @@ service-upload-authorize = "service_upload.authorize:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-service_upload = ["models/*"]
+service_upload = ["models/*", "static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

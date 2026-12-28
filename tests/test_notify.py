@@ -304,3 +304,40 @@ def test_failed_email_shown_on_the_recording(tmp_path):
     app = web.App(h.cfg)
     page = app.recording_page(SUNDAY, {})
     assert "not sent" in page and "server down" in page and "Send now" in page
+
+
+# --- the admin and the distribution list ----------------------------------------
+
+LIST = EmailSettings(**{**READY.__dict__, "recipients": ("office@church.org",), "admin": "me@example.com"})
+
+
+def test_the_admin_is_copied_on_what_the_list_gets(tmp_path):
+    h, sent = Harness(tmp_path), []
+    notify.save(h.cfg, LIST)
+    uploaded(h, sent)
+    (msg,) = sent
+    assert msg["To"] == "office@church.org" and msg["Cc"] == "me@example.com"
+    assert h.state(SUNDAY)["emailed_to"] == ["office@church.org", "me@example.com"]
+
+
+def test_an_admin_already_on_the_list_gets_one_copy():
+    s = EmailSettings(**{**LIST.__dict__, "recipients": ("Me@example.com", "office@church.org")})
+    msg = notify.compose(s, title="T", video_id="v")
+    assert msg["Cc"] is None and s.everyone == s.recipients
+
+
+def test_with_no_list_the_admin_still_gets_the_link():
+    s = EmailSettings(**{**LIST.__dict__, "recipients": ()})
+    msg = notify.compose(s, title="T", video_id="v")
+    assert msg["To"] == "me@example.com" and msg["Cc"] is None and s.ready
+
+
+def test_only_one_admin():
+    with pytest.raises(EmailError, match="single address"):
+        notify.from_form({"admin": "a@b.org, c@d.org"}, EmailSettings())
+
+
+def test_a_partly_refused_email_is_an_error(smtp, monkeypatch):
+    monkeypatch.setattr(smtp, "send_message", lambda self, msg: {"office@church.org": (550, b"no such user")})
+    with pytest.raises(EmailError, match=r"refused office@church\.org; everyone else"):
+        notify.send(LIST, notify.compose(LIST, title="T", video_id="v"))

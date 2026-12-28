@@ -105,3 +105,23 @@ def test_deploys_leave_the_upload_timer_alone():
             words = line.split()
             turns_on = words[:2] in (["systemctl", "enable"], ["systemctl", "start"], ["systemctl", "restart"])
             assert not (turns_on and "service-upload.timer" in words), line
+
+
+def test_the_lock_file_covers_what_pyproject_needs():
+    """The container installs only what's locked, so a dependency missing from it would break the deploy."""
+    import tomllib
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    lock = (ROOT / "requirements.lock").read_text(encoding="utf-8")
+    locked: dict[str, list[str]] = {}
+    for name, version in re.findall(r"^([A-Za-z0-9._-]+)==([^\s;\\]+)", lock, re.M):
+        locked.setdefault(canonicalize_name(name), []).append(version)
+    for text in project["dependencies"]:
+        need = Requirement(text)
+        versions = locked.get(canonicalize_name(need.name))
+        assert versions and all(need.specifier.contains(v) for v in versions), (text, versions)
+    for script in ("deploy/install.sh", ".github/workflows/test.yml"):
+        assert "--require-hashes -r" in (ROOT / script).read_text(encoding="utf-8"), script

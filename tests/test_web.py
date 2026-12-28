@@ -604,3 +604,24 @@ def test_logs_update_themselves(client, populated):
         assert "halfway there" in client.get("/logs")[1]
     finally:
         hist.close()
+
+
+def test_unclear_upload_is_settled_from_the_dashboard(client, populated):
+    store = StateStore(populated.cfg.paths.state_file)
+    store.update(EARLY, unclear=True, reason="It may already be on YouTube")
+    page = client.get("/")[1]
+    assert 'action="/settle-upload"' in page and 'action="/release"' not in page
+    _, r = client.post("/settle-upload", {"name": EARLY, "video": "nonsense"})
+    assert not r["ok"] and "link" in r["err"]
+    _, r = client.post("/settle-upload", {"name": EARLY, "video": "https://youtu.be/abcdefghijk"})
+    assert r["ok"], r
+    assert StateStore(populated.cfg.paths.state_file).get(EARLY)["stage"] == "uploaded"
+
+
+def test_system_shows_the_render_disk_and_the_share(client, populated, monkeypatch):
+    asked = []
+    usage = type("Usage", (), {"free": 5, "used": 95, "total": 100})()
+    monkeypatch.setattr(web, "disk_usage", lambda p: asked.append(p) or usage)
+    page = client.get("/system")[1]
+    assert "Render disk" in page and "Recordings share" in page
+    assert asked == [populated.cfg.paths.work_dir, populated.cfg.paths.watch_dir]
