@@ -84,7 +84,9 @@ normalisation. Only the trim varies.
   otherwise we'd pick up a stream that's still live.
 - **State is per-file with stages** (`seen → rendered → uploaded → done`,
   or `held`/`skipped`). A crash during upload resumes without re-rendering, and a
-  finished upload is never repeated.
+  finished upload is never repeated: a retry carries on with the same upload, so
+  YouTube says how much it has, or which video it became. If YouTube no longer
+  knows, the recording is held until someone looks (see [Operate](#operate)).
 - **Recordings are never moved or changed.** They stay on the NAS where OBS
   put them. The state file (on backed-up storage) is what says a recording is
   done, so the share can be mounted read-only.
@@ -467,7 +469,18 @@ service-upload release "2026-05-03 10-15-02.mp4" --no-trim
 
 Or use the form on the dashboard's Overview page. It's processed on the
 next timer run. A recording that fails 3 times in a row (render or upload)
-is also held.
+is also held. Not being able to reach YouTube doesn't count: that's tried again
+on every run for a day. **Process** then uploads the finished render without
+making it again.
+
+**It may already be on YouTube.** If an upload was cut off and YouTube can't say
+whether it finished, the recording is held rather than risk publishing it twice.
+Look in YouTube Studio, then use the form on the dashboard, or:
+
+```bash
+service-upload settle "2026-05-03 10-15-02.mp4" --video https://youtu.be/...   # it's there
+service-upload settle "2026-05-03 10-15-02.mp4" --not-there                    # it isn't: upload it
+```
 
 **After each service upload**, check the video on YouTube: it is already public.
 (Shorts are different: they wait for your approval.)

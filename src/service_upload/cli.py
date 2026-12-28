@@ -82,6 +82,14 @@ def _cmd_release(cfg, args) -> int:
     return 0
 
 
+def _cmd_settle(cfg, args) -> int:
+    from .pipeline import parse_video_id, settle_upload
+
+    settle_upload(cfg, args.name, None if args.not_there else parse_video_id(args.video))
+    print(f"{args.name}: {'will be uploaded' if args.not_there else 'marked as uploaded'} on the next run")
+    return 0
+
+
 def _cmd_web(cfg, args) -> int:
     from .web import run_server
 
@@ -117,6 +125,13 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--trim", type=float, help="seconds to cut from the start")
     group.add_argument("--no-trim", action="store_true", help="keep the whole recording")
     rel.set_defaults(func=_cmd_release)
+
+    settle = sub.add_parser("settle", help="say whether an interrupted upload reached YouTube")
+    settle.add_argument("name", help='recording filename, e.g. "2026-05-03 10-15-02.mp4"')
+    group = settle.add_mutually_exclusive_group(required=True)
+    group.add_argument("--video", help="it's there: the video's link or id")
+    group.add_argument("--not-there", action="store_true", help="it isn't there: upload it")
+    settle.set_defaults(func=_cmd_settle)
 
     web = sub.add_parser("web", help="serve the dashboard (what service-upload-web.service runs)")
     web.add_argument("--bind", help="address to listen on (default: dashboard.bind from the config)")

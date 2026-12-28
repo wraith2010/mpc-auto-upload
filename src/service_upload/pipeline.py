@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -36,7 +37,7 @@ from .history import History, HistoryLogHandler
 from .limits import uploads_left
 from .render import RenderJob
 from .state import Stage, StateStore
-from .upload import Uploader, YouTubeUploader, make_description, make_title
+from .upload import Uploader, UploadOffline, UploadUnclear, YouTubeUploader, make_description, make_title
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +45,9 @@ LIMIT_REACHED = "today's upload limit is used up"
 # Catching up can take all day; systemd kills a run at 6 hours (TimeoutStartSec). Past this,
 # leave the rest for the next run rather than start a render that might be cut off.
 RUN_BUDGET_SECONDS = 3 * 3600
+# While YouTube can't be reached, every run tries again for this long before a person is asked.
+OFFLINE_SECONDS = 24 * 3600
+CHECK_YOUTUBE = "Look in YouTube Studio, then say here whether it's there"
 
 
 def _default_uploader(cfg: Config) -> Uploader:
@@ -236,6 +240,8 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
             return Outcome(name, "skipped", reason)
 
     if stage in (None, Stage.SEEN):
+        if rec.get("upload_session"):  # a new render can't be sent to an upload begun with another file
+            raise UploadUnclear("an earlier upload was interrupted and its render is gone")
         now = run.deps.clock()
         if not _is_stable(path, rec or None, now, cfg.watch.min_age_minutes * 60):
             st = path.stat()
@@ -299,6 +305,8 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
     if stage is Stage.RENDERED:
         render_path = Path(rec["render"])
         if not render_path.exists():
+            if rec.get("upload_session"):
+                raise UploadUnclear("the upload was interrupted and its render is gone, so it can't be carried on")
             store.update(name, stage=Stage.SEEN, last_error="rendered file missing; will re-render")
             return Outcome(name, "waiting", "render missing; will re-render next run")
         if not uploads_left(cfg, store):
@@ -311,6 +319,10 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
             description=make_description(cfg.youtube.description, plan.recorded_at, cfg.schedule),
             tags=cfg.youtube.tags,
             category_id=cfg.youtube.category_id,
+            # Saved as soon as there is one: whatever happens next, the next try starts by asking
+            # YouTube about this upload instead of publishing the service a second time.
+            session=rec.get("upload_session"),
+            on_session=lambda uri: store.update(name, upload_session=uri),
         )
         rec = store.update(
             name,
@@ -320,6 +332,8 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
             uploaded_at=time.time(),
             attempts=0,
             last_error=None,
+            upload_session=None,
+            offline_since=None,
         )
         run.event(name, "uploaded", title, {"video_id": video_id, "title": title})
         stage = Stage.UPLOADED
@@ -332,13 +346,44 @@ def _advance(run: _Run, path: Path, plan: Plan) -> Outcome:
     return Outcome(name, stage.value if stage else "unknown")
 
 
+def _hold_unclear(run: _Run, name: str, exc: Exception) -> Outcome:
+    reason = f"It may already be on YouTube: {exc}. {CHECK_YOUTUBE}."
+    run.store.update(
+        name, stage=Stage.HELD, reason=reason, held_at=time.time(), unclear=True, last_error=None, offline_since=None
+    )
+    log.error("%s: held: %s", name, reason)
+    run.event(name, "held", reason)
+    return Outcome(name, "held", reason, error=True)
+
+
+def _record_offline(run: _Run, name: str, exc: Exception) -> Outcome:
+    """YouTube can't be reached. That says nothing about the recording, so it isn't counted as a failed attempt."""
+    rec, now = run.store.get(name) or {}, run.deps.clock()
+    since = rec.get("offline_since") or now
+    fields = {"offline_since": since, "last_error": str(exc)[-1000:]}
+    held = now - since >= OFFLINE_SECONDS
+    if held:
+        fields.update(stage=Stage.HELD, held_at=time.time(), reason=f"couldn't reach YouTube for a day: {exc}")
+    run.store.update(name, **fields)
+    log.warning("%s: couldn't reach YouTube, will try again: %s", name, exc)
+    # Said once at the start and once on giving up, not on every run in between.
+    news = held or not rec.get("offline_since")
+    if news:
+        run.event(name, "error", str(exc)[-1000:], {"offline": True, "held": held})
+    return Outcome(name, "error" if news else "waiting", str(exc), error=news)
+
+
 def _record_failure(run: _Run, name: str, exc: Exception) -> Outcome:
+    if isinstance(exc, UploadUnclear):
+        return _hold_unclear(run, name, exc)
+    if isinstance(exc, UploadOffline):
+        return _record_offline(run, name, exc)
     rec = run.store.get(name) or {}
     attempts = int(rec.get("attempts", 0)) + 1
     fields = {"attempts": attempts, "last_error": str(exc)[-1000:]}
     # Never hold something already on YouTube; it only needs cleanup.
     if attempts >= run.cfg.watch.max_attempts and rec.get("stage") != Stage.UPLOADED.value:
-        fields.update(stage=Stage.HELD, reason=f"failed {attempts} times: {exc}")
+        fields.update(stage=Stage.HELD, held_at=time.time(), reason=f"failed {attempts} times: {exc}")
     run.store.update(name, **fields)
     log.error("%s: %s", name, exc)
     run.event(name, "error", str(exc)[-1000:], {"attempts": attempts, "held": "stage" in fields})
@@ -409,8 +454,13 @@ def _run_requested(run: _Run, name: str, outcomes: list[Outcome]) -> None:
     try:
         rec = run.store.get(name) or {}
         stage = rec.get("stage")
-        resume = stage == Stage.RENDERED.value and Path(rec.get("render") or "").is_file()
-        if stage not in (Stage.DONE.value, Stage.UPLOADED.value) and not resume:
+        if rec.get("unclear"):
+            outcomes.append(Outcome(name, "held", rec.get("reason") or ""))
+            return
+        resume = resumable(rec)
+        if resume:  # only the upload failed: the finished render is still good
+            run.store.update(name, stage=Stage.RENDERED, attempts=0, reason=None, last_error=None, offline_since=None)
+        elif stage not in (Stage.DONE.value, Stage.UPLOADED.value):
             # Counts as a first look, so it isn't skipped for its age or made to wait for a
             # second run. _is_stable still refuses a file that was written to recently.
             st = path.stat()
@@ -420,6 +470,11 @@ def _run_requested(run: _Run, name: str, outcomes: list[Outcome]) -> None:
         outcomes.append(_advance(run, path, plan))
     except Exception as exc:
         outcomes.append(_record_failure(run, name, exc))
+
+
+def resumable(rec: dict) -> bool:
+    """Whether there's a finished render to upload, so there's no need to make it again."""
+    return rec.get("stage") in (Stage.RENDERED.value, Stage.HELD.value) and Path(rec.get("render") or "").is_file()
 
 
 def queue_skipped(cfg: Config, only: str | None = None) -> int:
@@ -452,8 +507,11 @@ def request_one(cfg: Config, name: str) -> None:
     if plan_recording(name, cfg.schedule) is None or Path(name).name != name:
         raise ValueError(f"{name} is not a recording")
     with _run_lock(cfg.paths.state_file):
-        if StateStore(cfg.paths.state_file).stage(name) in (Stage.DONE, Stage.UPLOADED):
+        rec = StateStore(cfg.paths.state_file).get(name) or {}
+        if rec.get("stage") in (Stage.DONE.value, Stage.UPLOADED.value):
             raise ValueError(f"{name} is already on YouTube")
+        if rec.get("unclear"):
+            raise ValueError(f"{name} may already be on YouTube. {CHECK_YOUTUBE}")
         path = cfg.paths.watch_dir / name
         if not path.is_file():
             raise FileNotFoundError(f"{name} is not in the watch folder")
@@ -505,6 +563,10 @@ def release(cfg: Config, name: str, trim_seconds: float, via: str = "command lin
             raise KeyError(f"{name} is not in the state file")
         if rec.get("stage") not in (Stage.HELD.value, Stage.SKIPPED.value):
             raise ValueError(f"{name} is {rec.get('stage')}, not held or skipped")
+        if rec.get("unclear"):
+            raise ValueError(f"{name} may already be on YouTube. {CHECK_YOUTUBE}")
+        if rec.get("upload_session"):
+            raise ValueError(f"the upload of {name} had begun and may have finished: press Process to carry on with it")
         src = cfg.paths.watch_dir / name
         st = src.stat()
         store.update(
@@ -513,8 +575,11 @@ def release(cfg: Config, name: str, trim_seconds: float, via: str = "command lin
             size=st.st_size,
             mtime=st.st_mtime,
             release={"trim_seconds": trim_seconds},
+            render=None,  # any earlier render has the wrong trim
             attempts=0,
             reason=None,
+            last_error=None,
+            offline_since=None,
         )
         _record_by_hand(cfg, name, "released", f"released from the {via}", trim_seconds, via)
         return store.get(name)
@@ -556,6 +621,7 @@ def reupload(cfg: Config, name: str, trim_seconds: float, via: str = "dashboard"
             mtime=st.st_mtime,
             release={"trim_seconds": trim_seconds},
             replaced=replaced,
+            render=None,
             video_id=None,
             uploaded_at=None,
             attempts=0,
@@ -564,6 +630,40 @@ def reupload(cfg: Config, name: str, trim_seconds: float, via: str = "dashboard"
         )
         _write_request(cfg, name)
         _record_by_hand(cfg, name, "reupload", f"re-upload requested from the {via}", trim_seconds, via)
+
+
+def settle_upload(cfg: Config, name: str, video_id: str | None, via: str = "command line") -> None:
+    """A person has looked on YouTube for an upload that may or may not have finished.
+
+    With ``video_id`` it's there, and only needs finishing off; with None it isn't, so upload it.
+    """
+    with _run_lock(cfg.paths.state_file):
+        store = StateStore(cfg.paths.state_file)
+        rec = store.get(name) or {}
+        if not rec.get("unclear"):
+            raise ValueError(f"{name} isn't waiting for anyone to look on YouTube")
+        clear = {"unclear": None, "upload_session": None, "attempts": 0, "reason": None, "last_error": None}
+        plan = plan_recording(name, cfg.schedule)
+        if video_id:
+            title = make_title(cfg.youtube.title_template, plan.recorded_at, cfg.schedule.service_weekday)
+            store.update(name, stage=Stage.UPLOADED, video_id=video_id, title=title, uploaded_at=time.time(), **clear)
+            detail = f"found on YouTube ({video_id}), from the {via}"
+        else:
+            stage = Stage.RENDERED if resumable(rec) else Stage.SEEN
+            store.update(name, stage=stage, **clear)
+            detail = f"not on YouTube, so it will be uploaded; from the {via}"
+        _record_event(cfg, name, "released", detail, {"video_id": video_id, "via": via})
+
+
+VIDEO_ID_RE = re.compile(r"(?:youtu\.be/|[?&]v=|/video/|/shorts/|/live/|^)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])")
+
+
+def parse_video_id(text: str) -> str:
+    """The id in a YouTube or YouTube Studio link, or an id on its own."""
+    m = VIDEO_ID_RE.search(text.strip())
+    if not m:
+        raise ValueError("paste the video's link from YouTube, such as https://youtu.be/abcdefghijk")
+    return m[1]
 
 
 def old_videos(rec: dict) -> list[dict]:
@@ -585,14 +685,19 @@ def mark_removed(cfg: Config, name: str, video_id: str) -> None:
 
 
 def _record_by_hand(cfg: Config, name: str, outcome: str, what: str, trim_seconds: float, via: str) -> None:
+    detail = f"{what}: " + (f"trim {fmt_seconds(trim_seconds)}" if trim_seconds else "no trim")
+    _record_event(cfg, name, outcome, detail, {"trim_seconds": trim_seconds, "via": via})
+
+
+def _record_event(cfg: Config, name: str, outcome: str, detail: str, data: dict) -> None:
+    """Something a person did outside a run, for the dashboard's history."""
     try:
         history = History.for_config(cfg)
     except Exception as exc:
-        log.warning("%s: could not record %r: %s", name, what, exc)
+        log.warning("%s: could not record %r: %s", name, detail, exc)
         return
     try:
-        detail = f"{what}: " + (f"trim {fmt_seconds(trim_seconds)}" if trim_seconds else "no trim")
-        history.event(name, outcome, detail, {"trim_seconds": trim_seconds, "via": via})
+        history.event(name, outcome, detail, data)
     finally:
         history.close()
 

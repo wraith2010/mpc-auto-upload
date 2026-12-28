@@ -43,11 +43,14 @@ from .pipeline import (
     fmt_seconds,
     mark_removed,
     old_videos,
+    parse_video_id,
     preroll_reference,
     queue_skipped,
     release,
     request_one,
+    resumable,
     reupload,
+    settle_upload,
 )
 from .shorts_store import load as load_shorts
 from .shorts_store import published_times
@@ -294,6 +297,8 @@ def _note(cfg: Config, row: dict, now: float, min_age: float) -> str:
     if stage == "skipped":
         return "Already old when first seen, so not uploaded. Queue it, process it now, or release it with your own cut point."
 
+    if rec.get("offline_since") and stage != "done":
+        return f"Couldn't reach YouTube since {when(rec['offline_since'])}; tried again on every run: {e(rec['last_error'])}"
     if rec.get("last_error") and stage != "done":
         tries = f"attempt {rec.get('attempts', 1)} of {cfg.watch.max_attempts}"
         return f"Failed ({e(tries)}), retried next run: {e(rec['last_error'])}"
@@ -1022,7 +1027,7 @@ class App(ShortsPages):
         if det:
             meta.append(f"<span class=chip>{icon('wave')}{e(_det_summary(det))}</span>")
         actions = (
-            self.release_form(name, r)
+            self.held_forms(name, r)
             if held
             else (
                 f"<span class=lbl>Retried automatically on the next run. After {self.cfg.watch.max_attempts} failures it "
@@ -1037,6 +1042,37 @@ class App(ShortsPages):
             f"<div class=rv-body><p class=problem>{r['note']}</p></div>"
             f"<div class=rv-actions>{actions}</div></article>"
         )
+
+    def held_forms(self, name: str, r: dict) -> str:
+        """What can be done about a held recording, which depends on how far it got."""
+        rec = r["rec"]
+        if rec.get("unclear"):
+            return self.settle_form(name)
+        # Once an upload has begun it can only be carried on: a new trim could publish it twice.
+        return self.process_form(r) + ("" if rec.get("upload_session") else self.release_form(name, r))
+
+    def settle_form(self, name: str) -> str:
+        hid = f'<input type=hidden name=name value="{e(name)}">'
+        return (
+            "<a href='https://studio.youtube.com/' target=_blank rel=noopener>Open YouTube Studio</a>"
+            f'<form method=post action="/settle-upload" data-async data-busy="Saving…">{hid}'
+            "<span class=group><input name=video placeholder='https://youtu.be/…' required "
+            "aria-label=\"The video's link\"><button class=primary>It's there</button></span></form>"
+            f'<form method=post action="/settle-upload" data-async data-busy="Saving…" '
+            f'data-confirm="Click again: not there, upload it">{hid}'
+            "<button class=ghost name=mode value=missing>It isn't there: upload it</button></form>"
+        )
+
+    def settle_action(self, form: dict[str, str]) -> tuple[str, str]:
+        name, missing = form.get("name", ""), form.get("mode") == "missing"
+        try:
+            settle_upload(self.cfg, name, None if missing else parse_video_id(form.get("video", "")), via="dashboard")
+        except (ValueError, OSError, RuntimeError) as ex:
+            msg = str(ex)
+            return "", msg + (": try again when it finishes" if "in progress" in msg else "")
+        if missing:
+            return f"{name} uploads on the next run.", ""
+        return f"Noted: {name} is on YouTube. The next run finishes it off.", ""
 
     def release_form(self, name: str, r: dict) -> str:
         plan = plan_recording(name, self.cfg.schedule)
@@ -1058,7 +1094,9 @@ class App(ShortsPages):
         if not r.get("file"):
             return False
         return r["stage"] in ("new", "seen", "rendered", "skipped") or (
-            r["stage"] == "held" and bool(r["rec"].get("attempts"))
+            r["stage"] == "held"
+            and not r["rec"].get("unclear")
+            and (bool(r["rec"].get("attempts")) or resumable(r["rec"]))
         )
 
     def process_form(self, r: dict) -> str:
@@ -1320,7 +1358,7 @@ class App(ShortsPages):
             body.append(
                 f"<div class='alert warn'>{icon('alert')}<div><b>Held for review.</b> {r['note']}</div></div>"
                 f"<div class=rv><div class=rv-actions style='padding-left:20px'>"
-                f"{self.release_form(name, r).replace('data-async', 'data-async data-reload')}</div></div>"
+                f"{self.held_forms(name, r).replace('data-async', 'data-async data-reload')}</div></div>"
             )
         elif r["stage"] == "skipped":
             body.append(
@@ -2205,6 +2243,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/release":
                 msg, err = self.app.release_action(form)
+            elif path == "/settle-upload":
+                msg, err = self.app.settle_action(form)
             elif path == "/process":
                 msg, err = self.app.process_action(form)
             elif path == "/reupload":

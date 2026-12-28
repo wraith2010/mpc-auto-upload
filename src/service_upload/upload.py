@@ -10,6 +10,7 @@ import logging
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from http.client import HTTPException
 from pathlib import Path
 from typing import Protocol
 
@@ -21,16 +22,40 @@ PRIVACY_STATUS = "public"
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 CHUNK_BYTES = 16 * 1024 * 1024
 MAX_RETRIES = 6
-RETRYABLE_STATUS = {500, 502, 503, 504}
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+GONE_STATUS = {404, 410}  # for an upload in progress: YouTube has forgotten it
 
 
 class UploadError(RuntimeError):
     pass
 
 
+class UploadOffline(UploadError):
+    """YouTube couldn't be reached, or had a passing fault: worth trying again for a good while."""
+
+
+class UploadUnclear(UploadError):
+    """The video may or may not be on YouTube. Only a person can tell, so never send it again unasked."""
+
+
 class Uploader(Protocol):
-    def upload(self, path: Path, *, title: str, description: str, tags: tuple[str, ...], category_id: str) -> str:
-        """Upload ``path`` and return the YouTube video id."""
+    def upload(
+        self,
+        path: Path,
+        *,
+        title: str,
+        description: str,
+        tags: tuple[str, ...],
+        category_id: str,
+        session: str | None = None,
+        on_session: Callable[[str], None] | None = None,
+    ) -> str:
+        """Upload ``path`` and return the YouTube video id.
+
+        ``on_session`` is given the address of the upload in progress. Passing it back as ``session``
+        after a failure or a crash carries on with that same upload: YouTube says how much it has,
+        or which video it became, so the file can't be published twice.
+        """
 
 
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -122,11 +147,22 @@ def build_body(*, title: str, description: str, tags: tuple[str, ...], category_
     }
 
 
-def _retryable(exc: Exception) -> bool:
+def _status(exc: Exception) -> int | None:
     status = getattr(getattr(exc, "resp", None), "status", None)
+    return None if status is None else int(status)
+
+
+def _retryable(exc: Exception) -> bool:
+    from google.auth.exceptions import GoogleAuthError, TransportError
+    from httplib2 import HttpLib2Error
+
+    status = _status(exc)
     if status is not None:
-        return int(status) in RETRYABLE_STATUS
-    return isinstance(exc, (OSError, TimeoutError))
+        return status in RETRYABLE_STATUS
+    if isinstance(exc, GoogleAuthError):  # the sign-in is renewed mid-upload too
+        return isinstance(exc, TransportError) or bool(getattr(exc, "retryable", False))
+    # HttpLib2Error includes a failed DNS lookup, which isn't an OSError there.
+    return isinstance(exc, (OSError, HTTPException, HttpLib2Error))
 
 
 class YouTubeUploader:
@@ -154,7 +190,12 @@ class YouTubeUploader:
         creds = Credentials.from_authorized_user_file(str(token), SCOPES)
         if not creds.valid:
             if creds.expired and creds.refresh_token:
-                creds.refresh(Request())
+                try:
+                    creds.refresh(Request())
+                except Exception as exc:
+                    if _retryable(exc):
+                        raise UploadOffline(f"couldn't reach Google to sign in: {exc}") from exc
+                    raise
                 tmp = token.with_name(token.name + ".tmp")
                 tmp.write_text(creds.to_json(), encoding="utf-8")
                 tmp.replace(token)
@@ -162,25 +203,58 @@ class YouTubeUploader:
                 raise UploadError(f"OAuth token at {token} is invalid; re-run service-upload-authorize")
         return cls(build("youtube", "v3", credentials=creds, cache_discovery=False))
 
-    def upload(self, path: Path, *, title: str, description: str, tags: tuple[str, ...], category_id: str) -> str:
+    def upload(
+        self,
+        path: Path,
+        *,
+        title: str,
+        description: str,
+        tags: tuple[str, ...],
+        category_id: str,
+        session: str | None = None,
+        on_session: Callable[[str], None] | None = None,
+    ) -> str:
         body = build_body(title=title, description=description, tags=tags, category_id=category_id)
         request = self._service.videos().insert(part="snippet,status", body=body, media_body=self._media_factory(path))
+        if session:
+            # The library has no public way to pick up an earlier upload. In its "error state" it asks
+            # YouTube what it already has before sending anything, which is just what's needed.
+            request.resumable_uri = session
+            request._in_error_state = True
+            log.info("upload %s: asking YouTube how far the earlier upload got", path.name)
+        saved = session
+
+        def current_session() -> str | None:
+            nonlocal saved
+            uri = getattr(request, "resumable_uri", None)
+            if uri and uri != saved and on_session is not None:
+                on_session(uri)
+            saved = uri
+            return uri
+
         response = None
         retries = 0
         while response is None:
             try:
                 status, response = request.next_chunk()
+                current_session()
                 retries = 0
                 if status is not None:
                     log.info("upload %s: %d%%", path.name, int(status.progress() * 100))
             except Exception as exc:
-                if not _retryable(exc) or retries >= MAX_RETRIES:
+                if current_session() and _status(exc) in GONE_STATUS:
+                    raise UploadUnclear(
+                        f"the upload of {path.name} was interrupted and YouTube no longer says whether it finished"
+                    ) from exc
+                if not _retryable(exc):
                     raise UploadError(f"upload of {path.name} failed: {exc}") from exc
+                if retries >= MAX_RETRIES:
+                    raise UploadOffline(f"upload of {path.name} failed: {exc}") from exc
                 retries += 1
                 delay = min(2**retries, 64)
                 log.warning("upload %s: retryable error (%s), retry %d in %ds", path.name, exc, retries, delay)
                 self._sleep(delay)
         video_id = response.get("id") if isinstance(response, dict) else None
         if not video_id:
-            raise UploadError(f"upload of {path.name} returned no video id: {response!r}")
+            raise UploadUnclear(f"YouTube took {path.name} but returned no video id: {response!r}")
         return video_id
